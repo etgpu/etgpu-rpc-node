@@ -207,7 +207,8 @@ async function prepare(cfg, { ref, backend, sha256, patches, patchSha, toolchain
   await step(['cmake', '-S', 'src', '-B', 'build', ...flags], { env });
   const jobs = String(cfg.build_jobs || Math.max(1, Math.floor(os.cpus().length / 2)));
   const target = fs.readFileSync(path.join(dir, 'src/tools/rpc/CMakeLists.txt'), 'utf8').includes('ggml-rpc-server') ? 'ggml-rpc-server' : 'rpc-server';
-  await step(['cmake', '--build', 'build', '--target', target, '-j', jobs], { env });
+  // at a lower priority, so services sharing the node keep their CPU
+  await step([...(process.platform === 'win32' ? [] : ['nice', '-n', '10']), 'cmake', '--build', 'build', '--target', target, '-j', jobs], { env });
   const bin = fs.readdirSync(path.join(dir, 'build/bin')).filter((n) => n === target || n === target + '.exe' || /\.(so|dylib|dll)(\.|$)/.test(n))
     .filter((n) => fs.lstatSync(path.join(dir, 'build/bin', n)).isFile());
   const ident = { build: id, ref, backend, archive_sha256: got, patch_set_sha256: patches ? patchSha : null, toolchain: toolchain || null,
