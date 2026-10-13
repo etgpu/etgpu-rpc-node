@@ -4,8 +4,8 @@
 //
 // On the GPU node:   etgpu-rpc-node init --name NODE_HOSTNAME [--ip ADDR ...]   then   etgpu-rpc-node serve
 // On the client:     etgpu-rpc-node connect HOST:PORT --build ID [--lease ID] [--local 50052]
-//                    etgpu-rpc-node call HOST:PORT caps | status | builds | cache | cache-verify
-//                                              | prepare TAG BACKEND [SHA256] | postmortem LEASE
+//                    etgpu-rpc-node call HOST:PORT caps | status | builds | cache | cache-verify | postmortem LEASE
+//                                              | prepare REF BACKEND [--sha256 ARCHIVE_SHA] [--patches FILE...] [--toolchain NAME]
 //
 // The control API is HTTPS with client certificates (Node.js). The data path is socat on both ends:
 // during a lease the node runs `socat OPENSSL-LISTEN:relay_port,verify=1 -> TCP:127.0.0.1:rpc_port` and the
@@ -166,11 +166,21 @@ const BACKEND_FLAGS = {
   cpu: () => ['-DGGML_METAL=OFF'], // upstream enables Metal by default on macOS
 };
 
-/// Build upstream llama.cpp at a release tag with the RPC server for one backend. Streams progress lines.
-async function prepare(cfg, { tag, backend, sha256 }, log) {
-  if (!/^[A-Za-z0-9._-]{1,40}$/.test(tag || '')) throw new Error('bad tag');
+/// Build upstream llama.cpp with the RPC server for one backend. REF is a release tag or a 40-hex commit; an
+/// optional patch set (checked against its sha256) is applied, and an optional toolchain named in the node's
+/// config adds its own cmake arguments and environment (for example a pinned HIP compiler). Streams progress.
+async function prepare(cfg, { ref, backend, sha256, patches, patchSha, toolchain }, log) {
+  const commit = /^[0-9a-f]{40}$/.test(ref || '');
+  if (!commit && !/^[A-Za-z0-9._-]{1,40}$/.test(ref || '')) throw new Error('ref must be a tag or a 40-hex commit');
   if (!BACKEND_FLAGS[backend]) throw new Error(`backend must be one of ${Object.keys(BACKEND_FLAGS).join(', ')}`);
-  const id = `${tag}-${backend}`; const dir = p('builds', id);
+  const tc = toolchain ? (cfg.toolchains || {})[toolchain] : null;
+  if (toolchain && (!ID_RE.test(toolchain) || !tc)) throw new Error(`toolchain ${toolchain} is not in the node's config`);
+  if (patches) {
+    const got = crypto.createHash('sha256').update(patches).digest('hex');
+    if (got !== patchSha) throw new Error(`patch set sha256 ${got} != ${patchSha}`);
+  }
+  const id = [commit ? ref.slice(0, 8) : ref, backend, ...(patches ? [`p${patchSha.slice(0, 12)}`] : []), ...(toolchain ? [toolchain] : [])].join('-');
+  const dir = p('builds', id);
   const done = verifiedBuild(id); if (done.ident) return { build: id, identity: done.ident, built: false };
   fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true });
   const step = (argv, opts = {}) => new Promise((resolve, reject) => {
@@ -178,20 +188,31 @@ async function prepare(cfg, { tag, backend, sha256 }, log) {
     const out = fs.createWriteStream(path.join(dir, 'build.log'), { flags: 'a' }); c.stdout.pipe(out); c.stderr.pipe(out);
     c.on('error', reject); c.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${argv[0]} exited ${code} (see ${dir}/build.log)`))));
   });
-  await step(['curl', '-sSfL', '-o', 'src.tgz', `https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/${tag}`]);
+  await step(['curl', '-sSfL', '-o', 'src.tgz', `https://codeload.github.com/ggml-org/llama.cpp/tar.gz/${commit ? ref : `refs/tags/${ref}`}`]);
   const got = sha256File(path.join(dir, 'src.tgz'));
   if (sha256 && got !== sha256) throw new Error(`archive sha256 ${got} != ${sha256}`);
   await step(['tar', 'xzf', 'src.tgz']);
   fs.renameSync(path.join(dir, fs.readdirSync(dir).find((n) => n.startsWith('llama.cpp-'))), path.join(dir, 'src'));
-  const flags = ['-DGGML_RPC=ON', '-DCMAKE_BUILD_TYPE=Release', '-DLLAMA_CURL=OFF', ...BACKEND_FLAGS[backend](cfg)];
-  await step(['cmake', '-S', 'src', '-B', 'build', ...flags]);
+  if (patches) {
+    fs.writeFileSync(path.join(dir, 'patchset.patch'), patches);
+    await step(['patch', '--fuzz=0', '-p1', '-s', '-d', 'src', '-i', path.join(dir, 'patchset.patch')]);
+  }
+  const env = { ...process.env };
+  if (backend === 'hip' && !tc) { // upstream's documented HIP configure: the ROCm clang and HIP path from hipconfig
+    const l = run(['hipconfig', '-l']), r = run(['hipconfig', '-R']);
+    if (l.status === 0 && r.status === 0) { env.HIPCXX = `${l.stdout.trim()}/clang`; env.HIP_PATH = r.stdout.trim(); }
+  }
+  Object.assign(env, tc?.env || {});
+  const flags = ['-DGGML_RPC=ON', '-DCMAKE_BUILD_TYPE=Release', '-DLLAMA_CURL=OFF', ...BACKEND_FLAGS[backend](cfg), ...(tc?.cmake_args || [])];
+  await step(['cmake', '-S', 'src', '-B', 'build', ...flags], { env });
   const jobs = String(cfg.build_jobs || Math.max(1, Math.floor(os.cpus().length / 2)));
   const target = fs.readFileSync(path.join(dir, 'src/tools/rpc/CMakeLists.txt'), 'utf8').includes('ggml-rpc-server') ? 'ggml-rpc-server' : 'rpc-server';
-  await step(['cmake', '--build', 'build', '--target', target, '-j', jobs]);
+  await step(['cmake', '--build', 'build', '--target', target, '-j', jobs], { env });
   const bin = fs.readdirSync(path.join(dir, 'build/bin')).filter((n) => n === target || n === target + '.exe' || /\.(so|dylib|dll)(\.|$)/.test(n))
     .filter((n) => fs.lstatSync(path.join(dir, 'build/bin', n)).isFile());
-  const ident = { build: id, tag, backend, archive_sha256: got, build_flags: flags, server: `build/bin/${bin.find((n) => n.startsWith(target))}`,
-    built_at: Math.floor(Date.now() / 1000), binaries: Object.fromEntries(bin.map((n) => [`build/bin/${n}`, sha256File(path.join(dir, 'build/bin', n))])) };
+  const ident = { build: id, ref, backend, archive_sha256: got, patch_set_sha256: patches ? patchSha : null, toolchain: toolchain || null,
+    build_flags: flags, server: `build/bin/${bin.find((n) => n.startsWith(target))}`, built_at: Math.floor(Date.now() / 1000),
+    binaries: Object.fromEntries(bin.map((n) => [`build/bin/${n}`, sha256File(path.join(dir, 'build/bin', n))])) };
   writeJson(path.join(dir, 'identity.json'), ident);
   return { build: id, identity: ident, built: true };
 }
@@ -307,7 +328,11 @@ function serve() {
         if (lease) return refuse(res, 409, 'busy', { lease: lease.id });
         res.writeHead(200, { 'content-type': 'application/x-ndjson' });
         const line = (v) => res.write(JSON.stringify({ schema: SCHEMA, ...v }) + '\n');
-        try { line({ event: 'done', ok: true, ...(await prepare(cfg, { tag: q.get('tag'), backend: q.get('backend'), sha256: q.get('sha256') }, line)) }); }
+        const chunks = []; let size = 0;
+        for await (const c of req) { size += c.length; if (size > 64 << 20) return line({ event: 'done', ok: false, error: 'patch set too large' }), res.end(); chunks.push(c); }
+        const patches = size ? Buffer.concat(chunks) : null;
+        try { line({ event: 'done', ok: true, ...(await prepare(cfg, { ref: q.get('ref'), backend: q.get('backend'), sha256: q.get('sha256'),
+          patches, patchSha: q.get('patch_sha256'), toolchain: q.get('toolchain') }, line)) }); }
         catch (e) { line({ event: 'done', ok: false, error: e.message }); }
         return res.end();
       }
@@ -328,7 +353,7 @@ function clientTls(hostport) {
   return { host, port: +port, servername: net.isIP(host) ? undefined : host, ca: c('ca.pem'), cert: c('client.pem'), key: c('client.key') };
 }
 
-function request(hostport, method, pathq, onLine) {
+function request(hostport, method, pathq, onLine, body) {
   const o = clientTls(hostport);
   return new Promise((resolve, reject) => {
     const sock = tls.connect(o);
@@ -337,7 +362,7 @@ function request(hostport, method, pathq, onLine) {
       res.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, i)); buf = buf.slice(i + 1); } });
       res.on('end', () => { if (buf) onLine(buf); resolve(res.statusCode); });
     });
-    req.on('error', reject); req.end();
+    req.on('error', reject); req.end(body);
     if (method === 'GET' && pathq.startsWith('/attach')) for (const s of ['SIGINT', 'SIGTERM']) process.once(s, () => { req.destroy(); resolve(200); });
   });
 }
@@ -345,11 +370,20 @@ function request(hostport, method, pathq, onLine) {
 async function call(argv) {
   const [hostport, verb, ...rest] = argv;
   const routes = { caps: ['GET', '/caps'], status: ['GET', '/status'], builds: ['GET', '/builds'], cache: ['GET', '/cache'], 'cache-verify': ['POST', '/cache-verify'],
-    prepare: ['POST', `/prepare?${new URLSearchParams({ tag: rest[0] || '', backend: rest[1] || '', ...(rest[2] ? { sha256: rest[2] } : {}) })}`],
+    prepare: ['POST', ''],
     postmortem: ['GET', `/postmortem?lease=${encodeURIComponent(rest[0] || '')}`] };
   if (!routes[verb]) die(`unknown verb ${verb}`);
-  const code = await request(hostport, ...routes[verb], (l) => console.log(l));
-  process.exit(code === 200 ? 0 : 2);
+  let body;
+  if (verb === 'prepare') { // prepare REF BACKEND [--sha256 X] [--patches FILE...] [--toolchain NAME]
+    const files = []; for (let i = 2; i < rest.length; i++) if (rest[i] === '--patches') while (rest[i + 1] && !rest[i + 1].startsWith('--')) files.push(rest[++i]);
+    body = files.length ? Buffer.concat(files.map((f) => fs.readFileSync(f))) : undefined;
+    routes.prepare[1] = `/prepare?${new URLSearchParams({ ref: rest[0] || '', backend: rest[1] || '',
+      ...(opt(rest, '--sha256') ? { sha256: opt(rest, '--sha256') } : {}), ...(opt(rest, '--toolchain') ? { toolchain: opt(rest, '--toolchain') } : {}),
+      ...(body ? { patch_sha256: crypto.createHash('sha256').update(body).digest('hex') } : {}) })}`;
+  }
+  let failed = false;
+  const code = await request(hostport, ...routes[verb], (l) => { console.log(l); if (/"event":"done","ok":false/.test(l)) failed = true; }, body);
+  process.exit(code !== 200 ? 2 : failed ? 1 : 0);
 }
 
 /// Hold a lease and forward 127.0.0.1:LOCAL to the node's rpc-server through socat over mutual TLS, until interrupted.

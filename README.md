@@ -62,6 +62,7 @@ Write `~/.config/etgpu-rpc-node/config.json`:
 | `preempt` | services to stop for a lease and start again after it; each command is an argv array, never a shell string |
 | `llama_cache` | cache root (default `~/.cache/llama.cpp`; tensors go to `rpc/`) |
 | `server_path`, `server_sha256` | use an existing `rpc-server` binary instead of builds |
+| `toolchains` | named build settings a client can ask for: `{"NAME": {"cmake_args": [...], "env": {...}}}`, e.g. a pinned HIP compiler and its device libraries |
 
 Run the node (for example as a systemd user service):
 
@@ -86,6 +87,11 @@ etgpu-rpc-node call gpu-box.local:50443 prepare b11577 hip          # build rpc-
 etgpu-rpc-node connect gpu-box.local:50443 --build b11577-hip       # hold the lease; Ctrl-C ends it
 llama-cli -m model.gguf --rpc 127.0.0.1:50052 -ngl 99               # in another terminal
 ```
+
+`prepare REF BACKEND [--sha256 ARCHIVE_SHA] [--patches FILE...] [--toolchain NAME]`: REF is a release tag or a
+40-hex commit; patch files are sent in order, checked against their sha256 on the node and applied with
+`patch --fuzz=0 -p1`; NAME selects one of the node's `toolchains`. The build id names all of it
+(`<ref>-<backend>[-p<patch sha>][-<toolchain>]`), and every binary's sha256 is checked before each start.
 
 `connect` prints one JSON line per event (`preempted`, `ready`, `local-endpoint`, `server-exited`, `released`) and
 exits 0 when you end the lease, 1 if `rpc-server` exited, 2 if the lease was refused (`busy`, a missing or

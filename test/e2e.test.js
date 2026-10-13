@@ -94,6 +94,21 @@ test('relay port is closed without a lease', async () => {
   assert.strictEqual(r, 'closed');
 });
 
+test('prepare refuses an unknown toolchain before downloading', () => {
+  const t1 = cli(clientHome, ['call', `localhost:${PORT}`, 'prepare', 'b1', 'cpu', '--toolchain', 'nope']);
+  assert.strictEqual(t1.status, 1); assert.match(t1.stdout, /toolchain nope is not in the node's config/);
+});
+
+test('prepare refuses a patch set whose sha256 differs from the one declared', async () => {
+  const d = path.join(clientHome, 'client'); const r = (n) => fs.readFileSync(path.join(d, n));
+  const out = await new Promise((resolve, reject) => {
+    const req = require('https').request({ host: '127.0.0.1', port: PORT, servername: 'localhost', method: 'POST', ca: r('ca.pem'), cert: r('client.pem'), key: r('client.key'),
+      path: `/prepare?ref=b1&backend=cpu&patch_sha256=${'0'.repeat(64)}` }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => resolve(b)); });
+    req.on('error', reject); req.end('some patch\n');
+  });
+  assert.match(out, /"ok":false,"error":"patch set sha256 [0-9a-f]{64} != 0{64}"/);
+});
+
 test('cache-verify removes files whose content does not match their name', () => {
   const r = JSON.parse(cli(clientHome, ['call', `localhost:${PORT}`, 'cache-verify']).stdout);
   assert.strictEqual(r.verified, 1); assert.deepStrictEqual(r.removed.map((f) => f.hash), ['00000000deadbeef']);
