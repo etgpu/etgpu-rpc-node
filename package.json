@@ -1,0 +1,33 @@
+{
+  "name": "etgpu-rpc-node",
+  "version": "0.1.0",
+  "description": "Lend a GPU machine to one remote llama.cpp client at a time: rpc-server behind socat with TLS client certificates, with leases, service preemption and build identity checks.",
+  "bin": {
+    "etgpu-rpc-node": "bin/etgpu-rpc-node.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/e2e.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "llama.cpp",
+    "ggml",
+    "rpc",
+    "gpu",
+    "etgpu"
+  ],
+  "homepage": "https://etgpu.com",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/etgpu/etgpu-rpc-node.git"
+  },
+  "author": "Kaizu Denki Co., Ltd."
+}
