@@ -116,19 +116,23 @@ function gpuUsers() {
   return users;
 }
 
+/// Changes on every boot of the node (Linux); null elsewhere.
+function bootId() { try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return null; } }
+
 function gpus() {
   const out = [];
   if (process.platform === 'linux') {
     for (const c of fs.readdirSync('/sys/class/drm').filter((n) => /^card\d+$/.test(n))) {
       const dev = `/sys/class/drm/${c}/device`; const r = (n) => { try { return fs.readFileSync(`${dev}/${n}`, 'utf8').trim(); } catch { return null; } };
       if (r('vendor') !== '0x1002') continue;
-      out.push({ card: c, vendor: 'amd', pci_device: r('device'), vram_total: +r('mem_info_vram_total') || null, vram_used: +r('mem_info_vram_used') || null });
+      // pci_slot (e.g. 0000:03:00.0) is stable across reboots; the card number is not.
+      out.push({ card: c, vendor: 'amd', pci_device: r('device'), pci_slot: (() => { try { return path.basename(fs.realpathSync(dev)); } catch { return null; } })(), vram_total: +r('mem_info_vram_total') || null, vram_used: +r('mem_info_vram_used') || null });
     }
   }
-  const nv = run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used', '--format=csv,noheader,nounits']);
+  const nv = run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,pci.bus_id', '--format=csv,noheader,nounits']);
   if (nv.status === 0) for (const l of nv.stdout.split('\n').filter(Boolean)) {
-    const [name, total, used] = l.split(',').map((s) => s.trim());
-    out.push({ vendor: 'nvidia', name, vram_total: total * 2 ** 20, vram_used: used * 2 ** 20 });
+    const [name, total, used, bus] = l.split(',').map((s) => s.trim());
+    out.push({ vendor: 'nvidia', name, pci_slot: (bus || '').toLowerCase().replace(/^0000(?=[0-9a-f]{4}:)/, '') || null, vram_total: total * 2 ** 20, vram_used: used * 2 ** 20 });
   }
   return out;
 }
@@ -312,7 +316,7 @@ function serve() {
     const url = new URL(req.url, 'https://node'); const q = url.searchParams;
     const ok = (v) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ schema: SCHEMA, ok: true, ...v }) + '\n'); };
     try {
-      if (url.pathname === '/caps') return ok({ node: os.hostname(), platform: process.platform, gpus: gpus(), gpu_processes: gpuUsers(), builds: builds(),
+      if (url.pathname === '/caps') return ok({ node: os.hostname(), platform: process.platform, boot_id: bootId(), gpus: gpus(), gpu_processes: gpuUsers(), builds: builds(),
         lease: lease && { id: lease.id, state: lease.state }, cache: { dir: cacheDir(cfg), files: cacheFiles(cacheDir(cfg)).length } });
       if (url.pathname === '/status') return ok({ lease: lease && { id: lease.id, build: lease.build, state: lease.state, started: lease.started } });
       if (url.pathname === '/builds') return ok({ builds: builds() });

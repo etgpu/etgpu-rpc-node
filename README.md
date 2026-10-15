@@ -82,7 +82,7 @@ WantedBy=default.target
 ## Client
 
 ```sh
-etgpu-rpc-node call gpu-box.local:50443 caps                       # GPUs, GPU processes, builds, cache
+etgpu-rpc-node call gpu-box.local:50443 caps                       # GPUs (with PCI slot), GPU processes, builds, cache, boot_id
 etgpu-rpc-node call gpu-box.local:50443 prepare b11577 hip          # build rpc-server from an upstream tag
 etgpu-rpc-node connect gpu-box.local:50443 --build b11577-hip       # hold the lease; Ctrl-C ends it
 llama-cli -m model.gguf --rpc 127.0.0.1:50052 -ngl 99               # in another terminal
