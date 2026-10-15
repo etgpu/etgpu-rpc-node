@@ -407,6 +407,10 @@ async function attach(cfg, query, res) {
     if (cfg.server_sha256 && sha256File(server) !== cfg.server_sha256) return refuse(res, 409, 'identity-mismatch', { server });
   } else { const b = verifiedBuild(build); if (!b.ident) return refuse(res, 409, 'build', b); server = path.join(b.dir, b.ident.server); cwd = b.dir;
     runEnv = (cfg.toolchains || {})[b.ident.toolchain]?.run_env || {}; }
+  // a preempted service that is working (its `busy` argv exits 0, e.g. ComfyUI with a queued prompt) is not stopped: the lease waits
+  // ponytail: a job submitted between this check and the stop below is interrupted by the stop
+  const working = (cfg.preempt || []).filter((e) => e.busy && run(e.active).status === 0 && run(e.busy).status === 0).map((e) => e.name);
+  if (working.length) return refuse(res, 409, 'service-busy', { services: working });
   const l = lease = { id, build, model, cfg, stopped: [], state: 'starting', started: Date.now(),
     cache: { model, hits: cfg.cache === false || !logsHits(server) ? null : 0, hit_bytes: 0, misses: 0, miss_bytes: 0, hashes: new Set() } };
   res.writeHead(200, { 'content-type': 'application/x-ndjson' });

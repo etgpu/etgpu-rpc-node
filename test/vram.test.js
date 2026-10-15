@@ -14,7 +14,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'etgpu-rpc-node-vram-'));
 const nodeHome = path.join(tmp, 'node'), clientHome = path.join(tmp, 'client'), sys = path.join(tmp, 'sysfs');
 const base = 53000 + Math.floor(Math.random() * 1000) * 4;
 const [PORT, RPC, RELAY] = [base, base + 1, base + 3];
-const flag = path.join(tmp, 'service-running');
+const flag = path.join(tmp, 'service-running'), busyFlag = path.join(tmp, 'service-busy');
 const GiB = 2 ** 30;
 const env = { ...process.env, ETGPU_RPC_NODE_HOME: nodeHome, ETGPU_RPC_NODE_SYSFS: sys };
 const cli = (home, args) => spawnSync(process.execPath, [BIN, ...args], { env: { ...process.env, ETGPU_RPC_NODE_HOME: home }, encoding: 'utf8' });
@@ -52,7 +52,7 @@ test.before(async () => {
   fs.mkdirSync(path.join(clientHome, 'client'), { recursive: true });
   for (const n of ['ca.pem', 'client.pem', 'client.key']) fs.copyFileSync(path.join(nodeHome, 'tls/client-bundle', n), path.join(clientHome, 'client', n));
   fs.writeFileSync(path.join(nodeHome, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: PORT, rpc_port: RPC, relay_port: RELAY, server_path: fake,
-    cache: false, preempt: [{ name: 'svc', active: ['test', '-f', flag], stop: ['rm', '-f', flag], start: ['touch', flag] }] }));
+    cache: false, preempt: [{ name: 'svc', active: ['test', '-f', flag], busy: ['test', '-f', busyFlag], stop: ['rm', '-f', flag], start: ['touch', flag] }] }));
   fs.writeFileSync(flag, '');
   serve = spawn(process.execPath, [BIN, 'serve'], { env });
   await until(async () => { try { return (await request('/status')).status === 200; } catch { return false; } });
@@ -87,6 +87,15 @@ test('lease: ready when it fits; a bad need_bytes is refused', async () => {
   assert.deepStrictEqual([rec.release.server.exited, rec.release.restored_ok, rec.release.confirmed, fs.existsSync(flag)], [true, true, true, true]);
   assert.strictEqual(rec.release.vram_used_after, 2 ** 30);
   for (const bad of ['0', '-1', '1.5', 'x']) assert.strictEqual((await request(`/attach?lease=v3&need_bytes=${bad}`)).status, 400);
+});
+
+test('lease: refused while a preempted service is working, and that service is left running', async () => {
+  fs.writeFileSync(busyFlag, '');
+  try {
+    const r = await request(`/attach?lease=v4&need_bytes=${GiB}`);
+    assert.deepStrictEqual([r.status, r.lines[0].refused, r.lines[0].detail.services], [409, 'service-busy', ['svc']]);
+    assert.ok(fs.existsSync(flag), 'the service was not stopped');
+  } finally { fs.rmSync(busyFlag, { force: true }); }
 });
 
 test('a malformed vram_reserve stops serve at start', () => {

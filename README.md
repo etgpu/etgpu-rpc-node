@@ -68,6 +68,7 @@ Write `~/.config/etgpu-rpc-node/config.json`:
 | `amdgpu_targets` | HIP builds only, e.g. `gfx1100;gfx1201` |
 | `build_jobs` | parallel jobs for `prepare` (default: half the CPUs) |
 | `preempt` | services to stop for a lease and start again after it; each command is an argv array, never a shell string |
+| `preempt[].busy` | optional argv that exits 0 while the service is working; the lease is then refused (`service-busy`) and nothing is stopped. ComfyUI: `["python3", "-c", "import json,sys,urllib.request as u; q=json.load(u.urlopen('http://127.0.0.1:8188/queue', timeout=5)); sys.exit(0 if q['queue_running'] or q['queue_pending'] else 1)"]` |
 | `llama_cache` | cache root (default `~/.cache/llama.cpp`; tensors go to `rpc/`) |
 | `cache_max_bytes` | size limit of the tensor cache (optional); applied when `serve` starts and after each lease, least recently used files first |
 | `vram_reserve` | VRAM a GPU keeps for others, e.g. a desktop on that card: `{"default": "auto", "<pci_slot>": "3GiB"}` with bytes, `"NGiB"`, `"NMiB"`, `"N%"` or `"auto"` (2 GiB when a display is connected to the card, else 0) |
