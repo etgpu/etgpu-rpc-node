@@ -90,6 +90,22 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
+### Mac node (Apple silicon, Metal)
+
+The same node runs on a Mac (Homebrew `node`, `socat`, `cmake` and the Xcode command line tools). Build with the
+`metal` backend (`prepare b11577 metal`). `caps` reports the GPU's share of unified memory (`iogpu.wired_limit_mb`, else
+about 2/3 of the memory up to 36 GiB and 3/4 above) and the driver's in-use memory; memory other apps hold on the CPU
+side is not counted. The reserve's `auto` keeps 2 GiB, since macOS always draws its screen with this GPU.
+
+```sh
+etgpu-rpc-node start      # serve as a launchd agent; it does not start again at login
+etgpu-rpc-node status     # running (pid N); lease: none | stopped
+etgpu-rpc-node stop       # ends a lease the same way as SIGTERM (checked release)
+etgpu-rpc-node mac-app    # ~/Applications/etGPU Node.app: a menu bar launcher with the state, Start, Stop and Quit
+```
+
+To keep the launcher in the menu bar after login, add `etGPU Node.app` to System Settings > General > Login Items.
+
 ## Client
 
 ```sh

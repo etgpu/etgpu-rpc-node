@@ -3,6 +3,7 @@
 // behind mutual TLS. Node.js standard library only; openssl is used once, by `init`, to make certificates.
 //
 // On the GPU node:   etgpu-rpc-node init --name NODE_HOSTNAME [--ip ADDR ...]   then   etgpu-rpc-node serve
+// On a Mac node:     etgpu-rpc-node start | stop | status   (a launchd agent)   and   etgpu-rpc-node mac-app [DIR] (Finder app)
 // On the client:     etgpu-rpc-node connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local 50052]
 //                    etgpu-rpc-node call HOST:PORT caps | status | builds | cache | cache-verify | postmortem LEASE
 //                                              | cache-delete MODEL | cache-delete --unattributed
@@ -120,8 +121,11 @@ function gpuUsers() {
   return users;
 }
 
-/// Changes on every boot of the node (Linux); null elsewhere.
-function bootId() { try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return null; } }
+/// Changes on every boot of the node (Linux boot_id, macOS kern.bootsessionuuid); null elsewhere.
+function bootId() {
+  if (process.platform === 'darwin') return run(['sysctl', '-n', 'kern.bootsessionuuid']).stdout?.trim() || null;
+  try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return null; }
+}
 
 // Tests point these at a fake tree; a node always reads the real /sys and /proc.
 const SYS = process.env.ETGPU_RPC_NODE_SYSFS || '';
@@ -177,6 +181,15 @@ function gpus(cfg = {}) {
         vram_processes: Object.values(procs.by[slot] || {}), vram_unreadable_processes: procs.unreadable };
       out.push(g);
     }
+  }
+  if (process.platform === 'darwin' && !SYS) { // Apple silicon: the GPU's share of unified memory, from sysctl and the AGX driver's statistics
+    const mem = +run(['sysctl', '-n', 'hw.memsize']).stdout; const wired = +run(['sysctl', '-n', 'iogpu.wired_limit_mb']).stdout * 2 ** 20;
+    const io = run(['ioreg', '-r', '-c', 'AGXAccelerator', '-d', '1']).stdout || ''; const used = /"In use system memory"=(\d+)/.exec(io);
+    // ponytail: Metal's recommendedMaxWorkingSetSize needs the Metal API; macOS's default GPU limit is about 2/3 of the memory up to
+    // 36 GiB and 3/4 above (iogpu.wired_limit_mb overrides it). Memory other apps hold on the CPU side is not counted.
+    if (io) out.push({ vendor: 'apple', name: (/"model" = "([^"]+)"/.exec(io) || [])[1] || null, pci_slot: 'apple-gpu', unified_memory: mem,
+      vram_total: wired || Math.floor(mem * (mem <= 36 * 2 ** 30 ? 2 / 3 : 3 / 4)), vram_used: used ? +used[1] : null,
+      display: true, display_outputs: [] }); // macOS always runs its window server on this GPU
   }
   const nv = run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,pci.bus_id', '--format=csv,noheader,nounits']);
   if (nv.status === 0) for (const l of nv.stdout.split('\n').filter(Boolean)) {
@@ -303,6 +316,7 @@ const BACKEND_FLAGS = {
   hip: (cfg) => ['-DGGML_HIP=ON', ...(cfg.amdgpu_targets ? [`-DAMDGPU_TARGETS=${cfg.amdgpu_targets}`] : [])],
   cuda: () => ['-DGGML_CUDA=ON'],
   vulkan: () => ['-DGGML_VULKAN=ON'],
+  metal: () => ['-DGGML_METAL=ON'],
   cpu: () => ['-DGGML_METAL=OFF'], // upstream enables Metal by default on macOS
 };
 
@@ -602,14 +616,159 @@ async function connect(argv) {
   process.exit(code !== 200 ? 2 : exited ? 1 : 0);
 }
 
+// ------------------------------------------------------------------------------------------------ Mac node: launchd agent and Finder app
+
+const LABEL = 'com.etgpu.rpc-node';
+const xml = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/// start | stop | status of `serve` as a launchd agent. Its plist lives in the node's home, not in LaunchAgents: it runs
+/// only when started and does not come back at login. stop ends a lease the same way as SIGTERM (checked release).
+function service(verb) {
+  if (process.platform !== 'darwin') die('start/stop/status manage a launchd agent on macOS; on Linux use a systemd user service (README)');
+  const domain = `gui/${process.getuid()}`; const plist = p('launchd.plist');
+  const state = () => { const r = run(['launchctl', 'print', `${domain}/${LABEL}`]); const pid = /\bpid = (\d+)/.exec(r.stdout || '');
+    return { loaded: r.status === 0, pid: pid ? +pid[1] : null, lease: readJson(p('state', 'lease.json'), null) }; };
+  let s = state();
+  if (verb === 'start' && !s.loaded) {
+    if (!readJson(p('config.json'))) die(`no ${p('config.json')} (see README)`);
+    const env = { ETGPU_RPC_NODE_HOME: HOME, PATH: [path.dirname(process.execPath), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':') };
+    fs.writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${LABEL}</string>
+<key>ProgramArguments</key><array>${[process.execPath, __filename, 'serve'].map((a) => `<string>${xml(a)}</string>`).join('')}</array>
+<key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join('')}</dict>
+<key>RunAtLoad</key><true/>
+<key>ExitTimeOut</key><integer>30</integer>
+<key>StandardOutPath</key><string>${xml(p('serve.log'))}</string>
+<key>StandardErrorPath</key><string>${xml(p('serve.log'))}</string>
+</dict></plist>
+`);
+    const r = run(['launchctl', 'bootstrap', domain, plist]); if (r.status !== 0) die(`launchctl bootstrap: ${r.stderr.trim()}`);
+  }
+  if (verb === 'stop' && s.loaded) {
+    const r = run(['launchctl', 'bootout', `${domain}/${LABEL}`]); if (r.status !== 0) die(`launchctl bootout: ${r.stderr.trim()}`);
+  }
+  const ended = verb === 'stop' && s.lease; s = state();
+  if (verb === 'start' && !s.loaded) die(`not running (see ${p('serve.log')})`);
+  console.log(s.loaded ? `running${s.pid ? ` (pid ${s.pid})` : ''}; lease: ${s.lease ? s.lease.id : 'none'}`
+    : `stopped${ended ? `; ended lease ${ended.id}` : ''}`);
+}
+
+/// A menu bar launcher (a stay-open AppleScriptObjC applet made by osacompile, no Dock icon): the node's state,
+/// Start, Stop (asks first when a client holds a lease) and Quit. It polls `status` every 10 s.
+function macApp(argv) {
+  if (process.platform !== 'darwin') die('mac-app is for macOS');
+  const app = path.join(path.resolve(argv[0] || path.join(os.homedir(), 'Applications')), 'etGPU Node.app');
+  const q = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  const cmd = `quoted form of ${q(process.execPath)} & " " & quoted form of ${q(__filename)}`;
+  const envp = process.env.ETGPU_RPC_NODE_HOME ? `"ETGPU_RPC_NODE_HOME=" & quoted form of ${q(HOME)} & " " & ` : '';
+  const script = `use AppleScript version "2.4"
+use framework "Foundation"
+use framework "AppKit"
+use scripting additions
+property statusItem : missing value
+property stateLine : missing value
+property lastState : ""
+
+on cli(v)
+  return do shell script ${envp}${cmd} & " " & v & " 2>&1"
+end cli
+
+on addItem(m, t, a)
+  set i to m's addItemWithTitle:t action:a keyEquivalent:""
+  i's setTarget:me
+  return i
+end addItem
+
+on run
+  set statusItem to current application's NSStatusBar's systemStatusBar()'s statusItemWithLength:(current application's NSVariableStatusItemLength)
+  set m to current application's NSMenu's alloc()'s init()
+  m's setAutoenablesItems:false
+  set stateLine to m's addItemWithTitle:"" action:(missing value) keyEquivalent:""
+  stateLine's setEnabled:false
+  m's addItem:(current application's NSMenuItem's separatorItem())
+  my addItem(m, "Start", "startNode:")
+  my addItem(m, "Stop", "stopNode:")
+  m's addItem:(current application's NSMenuItem's separatorItem())
+  my addItem(m, "Quit", "quitLauncher:")
+  statusItem's setMenu:m
+  my refresh()
+end run
+
+on refresh()
+  try
+    set lastState to cli("status")
+  on error e
+    set lastState to e
+  end try
+  stateLine's setTitle:lastState
+  if lastState starts with "running" then
+    statusItem's button()'s setTitle:"etGPU ●"
+  else
+    statusItem's button()'s setTitle:"etGPU ○"
+  end if
+end refresh
+
+on idle
+  my refresh()
+  return 10
+end idle
+
+on run_(v)
+  try
+    cli(v)
+  on error e
+    activate
+    display alert "etGPU Node" message e
+  end try
+  my refresh()
+end run_
+
+on startNode:sender
+  my run_("start")
+end startNode:
+
+on stopNode:sender
+  my refresh()
+  if lastState starts with "running" and lastState does not contain "lease: none" then
+    activate
+    try
+      display dialog "A client is using this Mac's GPU. Stop anyway? Its lease ends." buttons {"Cancel", "Stop"} default button "Cancel" with icon caution
+    on error
+      return
+    end try
+  end if
+  my run_("stop")
+end stopNode:
+
+on quitLauncher:sender
+  quit
+end quitLauncher:
+
+on quit
+  if statusItem is not missing value then current application's NSStatusBar's systemStatusBar()'s removeStatusItem:statusItem
+  continue quit
+end quit
+`;
+  fs.mkdirSync(path.dirname(app), { recursive: true }); fs.rmSync(app, { recursive: true, force: true });
+  for (const argv of [['osacompile', '-s', '-o', app, '-e', script],
+    ['plutil', '-insert', 'LSUIElement', '-bool', 'true', path.join(app, 'Contents', 'Info.plist')], // menu bar only, no Dock icon
+    ['codesign', '--force', '--sign', '-', app]]) { // the Info.plist change breaks osacompile's ad-hoc seal
+    const r = run(argv); if (r.status !== 0) die(`${argv[0]}: ${r.stderr.trim()}`);
+  }
+  console.log(app);
+}
+
 // ------------------------------------------------------------------------------------------------ main
 
 function opt(argv, name) { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; }
 
 const [cmd, ...argv] = process.argv.slice(2);
-const commands = { init: () => init(argv), serve, call: () => call(argv), connect: () => connect(argv) };
+const commands = { init: () => init(argv), serve, call: () => call(argv), connect: () => connect(argv),
+  start: () => service('start'), stop: () => service('stop'), status: () => service('status'), 'mac-app': () => macApp(argv) };
 if (!commands[cmd]) {
-  console.error('usage: etgpu-rpc-node init [--name HOST] [--ip ADDR]... | serve | call HOST:PORT VERB [ARGS] | connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local PORT]');
+  console.error('usage: etgpu-rpc-node init [--name HOST] [--ip ADDR]... | serve | start | stop | status | mac-app [DIR] | call HOST:PORT VERB [ARGS] | connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local PORT]');
   process.exit(2);
 }
 Promise.resolve(commands[cmd]()).catch((e) => die(e.message));
