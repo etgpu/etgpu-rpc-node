@@ -648,6 +648,8 @@ function service(verb) {
   }
   if (verb === 'stop' && s.loaded) {
     const r = run(['launchctl', 'bootout', `${domain}/${LABEL}`]); if (r.status !== 0) die(`launchctl bootout: ${r.stderr.trim()}`);
+    // bootout can return before serve has ended its lease and exited (ExitTimeOut 30 s)
+    for (const t0 = Date.now(); state().loaded && Date.now() - t0 < 40000;) run(['sleep', '0.5']);
   }
   const ended = verb === 'stop' && s.lease; s = state();
   if (verb === 'start' && !s.loaded) die(`not running (see ${p('serve.log')})`);
