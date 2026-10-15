@@ -190,7 +190,8 @@ function gpus(cfg = {}) {
     // 36 GiB and 3/4 above (iogpu.wired_limit_mb overrides it). Memory other apps hold on the CPU side is not counted.
     if (io) out.push({ vendor: 'apple', name: (/"model" = "([^"]+)"/.exec(io) || [])[1] || null, pci_slot: 'apple-gpu', unified_memory: mem,
       vram_total: wired || Math.floor(mem * (mem <= 36 * 2 ** 30 ? 2 / 3 : 3 / 4)), vram_used: used ? +used[1] : null,
-      display: true, display_outputs: [] }); // macOS always runs its window server on this GPU
+      display: true, display_outputs: [], // macOS always runs its window server on this GPU
+      product: (/"product-name" = <"([^"]+)">/.exec(run(['ioreg', '-p', 'IODeviceTree', '-r', '-n', 'product', '-d', '1']).stdout || '') || [])[1] || null });
   }
   const nv = run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,pci.bus_id', '--format=csv,noheader,nounits']);
   if (nv.status === 0) for (const l of nv.stdout.split('\n').filter(Boolean)) {
