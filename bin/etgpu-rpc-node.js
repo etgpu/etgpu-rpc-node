@@ -438,6 +438,8 @@ async function attach(cfg, query, res) {
   const args = ['-H', '127.0.0.1', '-p', String(cfg.rpc_port), ...(cfg.device ? ['-d', cfg.device] : []), ...(cfg.cache === false ? [] : ['-c'])];
   const child = l.child = spawn(server, args, { cwd, env: { ...process.env, ...runEnv, LLAMA_CACHE: path.dirname(cacheDir(cfg)) }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.logText = ''; let partial = '';
+  // a Mac node does not idle-sleep while it serves a lease; caffeinate ends with rpc-server
+  if (process.platform === 'darwin') spawn('caffeinate', ['-i', '-w', String(child.pid)], { stdio: 'ignore' }).on('error', () => {});
   const onData = (d) => { const s = d.toString(); child.logText = (child.logText + s).slice(-20000);
     const ls = (partial + s).split('\n'); partial = ls.pop().slice(-4096); for (const line of ls) cacheLine(l, line); };
   child.stdout.on('data', onData); child.stderr.on('data', onData);
