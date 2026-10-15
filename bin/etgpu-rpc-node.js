@@ -53,10 +53,11 @@ function fileFnv(f) {
   return h.toString(16).padStart(16, '0');
 }
 
-/// Start socat with -d -d and resolve once it reports "listening on" (no probe connection is made).
-function startSocat(args, label) {
+/// Start socat with -d -d and resolve once it reports "listening on" (no probe connection is made). `own` gets the
+/// child as soon as it is spawned, so a lease that ends while socat starts still waits for its exit.
+function startSocat(args, label, own = () => {}) {
   const child = spawn('socat', ['-d', '-d', ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
-  child.logText = '';
+  child.logText = ''; own(child);
   return new Promise((resolve) => {
     const t = setTimeout(() => resolve({ child, ok: false }), 10000);
     child.stderr.on('data', (d) => { child.logText = (child.logText + d).slice(-20000); if (/listening on/.test(child.logText)) { clearTimeout(t); resolve({ child, ok: true }); } });
@@ -441,8 +442,7 @@ async function attach(cfg, query, res) {
   if (!up) return endLease(l, 'server-did-not-listen', send, res, { log: child.logText.split('\n').slice(-20) });
   const t = (n) => p('tls', n);
   const relay = await startSocat([`OPENSSL-LISTEN:${cfg.relay_port},bind=${cfg.host || '0.0.0.0'},reuseaddr,fork,nodelay,cert=${t('server.pem')},key=${t('server.key')},cafile=${t('ca.pem')},verify=1`,
-    `TCP:127.0.0.1:${cfg.rpc_port},nodelay`], 'relay');
-  l.relay = relay.child;
+    `TCP:127.0.0.1:${cfg.rpc_port},nodelay`], 'relay', (c) => { l.relay = c; });
   if (l.state !== 'starting') { if (alive(relay.child)) relay.child.kill('SIGTERM'); return; }
   if (!relay.ok) return endLease(l, 'relay-did-not-listen', send, res, { log: relay.child.logText.split('\n').slice(-20) });
   relay.child.on('exit', () => { if (l.state === 'ready') { l.state = 'relay-exited'; send({ event: 'relay-exited' }); res.end(); } });
