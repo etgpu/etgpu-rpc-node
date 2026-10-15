@@ -248,10 +248,11 @@ async function attach(cfg, query, res) {
   if (lease) return refuse(res, 409, 'busy', { lease: lease.id, state: lease.state });
   const id = query.get('lease') || `lease-${Date.now()}`; const build = query.get('build') || '';
   if (!ID_RE.test(id)) return refuse(res, 400, 'bad-lease-id', {});
-  let server, cwd;
+  let server, cwd, runEnv = {};
   if (cfg.server_path) { server = cfg.server_path; cwd = path.dirname(server);
     if (cfg.server_sha256 && sha256File(server) !== cfg.server_sha256) return refuse(res, 409, 'identity-mismatch', { server });
-  } else { const b = verifiedBuild(build); if (!b.ident) return refuse(res, 409, 'build', b); server = path.join(b.dir, b.ident.server); cwd = b.dir; }
+  } else { const b = verifiedBuild(build); if (!b.ident) return refuse(res, 409, 'build', b); server = path.join(b.dir, b.ident.server); cwd = b.dir;
+    runEnv = (cfg.toolchains || {})[b.ident.toolchain]?.run_env || {}; }
   const l = lease = { id, build, stopped: [], state: 'starting', started: Date.now() };
   res.writeHead(200, { 'content-type': 'application/x-ndjson' });
   res.on('close', () => endLease(l, ['server-exited', 'relay-exited'].includes(l.state) ? l.state : 'client-closed', send, res));
@@ -261,7 +262,7 @@ async function attach(cfg, query, res) {
   const busy = gpuUsers(); if (busy.length) return endLease(l, 'gpu-in-use', send, res, { processes: busy });
   writeJson(p('state', 'lease.json'), { id, build, stopped: l.stopped.map((e) => e.name), started: l.started });
   const args = ['-H', '127.0.0.1', '-p', String(cfg.rpc_port), ...(cfg.device ? ['-d', cfg.device] : []), ...(cfg.cache === false ? [] : ['-c'])];
-  const child = l.child = spawn(server, args, { cwd, env: { ...process.env, LLAMA_CACHE: path.dirname(cacheDir(cfg)) }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = l.child = spawn(server, args, { cwd, env: { ...process.env, ...runEnv, LLAMA_CACHE: path.dirname(cacheDir(cfg)) }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.logText = '';
   const onData = (d) => { const s = d.toString(); child.logText = (child.logText + s).slice(-20000); };
   child.stdout.on('data', onData); child.stderr.on('data', onData);

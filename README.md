@@ -62,7 +62,7 @@ Write `~/.config/etgpu-rpc-node/config.json`:
 | `preempt` | services to stop for a lease and start again after it; each command is an argv array, never a shell string |
 | `llama_cache` | cache root (default `~/.cache/llama.cpp`; tensors go to `rpc/`) |
 | `server_path`, `server_sha256` | use an existing `rpc-server` binary instead of builds |
-| `toolchains` | named build settings a client can ask for: `{"NAME": {"cmake_args": [...], "env": {...}}}`, e.g. a pinned HIP compiler and its device libraries |
+| `toolchains` | named build settings a client can ask for: `{"NAME": {"cmake_args": [...], "env": {...}, "run_env": {...}}}`, e.g. a pinned HIP compiler and its device libraries; `run_env` is set for the server of a build made with it (e.g. `ROCBLAS_TENSILE_LIBPATH` for a static rocBLAS) |
 
 Run the node (for example as a systemd user service):
 
