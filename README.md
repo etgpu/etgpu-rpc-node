@@ -14,9 +14,16 @@ behind **mutual TLS** and runs it only while a client holds a lease:
   turns the TLS relay back into a plain `127.0.0.1` port for llama.cpp.
 - A lease is one open connection. While it lasts, `rpc-server` runs and services you list (another
   `llama-server`, ComfyUI, …) are stopped; when it ends, `rpc-server` stops and those services start again.
+  The release is checked: the node waits for `rpc-server` and the relay to exit (SIGTERM, SIGKILL after 10 s) before it
+  starts the services, and the lease's record (`postmortem LEASE`) holds `release`: each exit, whether every service
+  started, the GPU's VRAM in use afterwards and `confirmed`. A new lease is refused (`busy`) until then.
 - Builds come from upstream release tags, with the sha256 of every binary recorded and checked before each start.
 - `rpc-server`'s tensor cache can be listed and verified (files whose content no longer matches their hash are removed),
   kept under a size limit (least recently used first), and deleted per model; each lease records its cache hits and misses.
+- `caps` reports each GPU's VRAM, the processes holding it (DRM fdinfo, as LocalAI's `drmfdinfo.go` reads it), whether a
+  display is connected to the card, the reserve you keep for others and what is left. A lease that asks for `need_bytes`
+  (`/attach?…&need_bytes=N`) is refused with `vram-short` before `rpc-server` starts, and the stopped services restored,
+  when the free VRAM minus the reserve is short.
 
 Requirements: Node.js 18 or later and socat on both machines, `openssl` (once, for certificates), and on the GPU
 node the usual llama.cpp build tools (`curl`, `tar`, `cmake`, a compiler and your GPU SDK: ROCm, CUDA or Vulkan).
@@ -63,6 +70,8 @@ Write `~/.config/etgpu-rpc-node/config.json`:
 | `preempt` | services to stop for a lease and start again after it; each command is an argv array, never a shell string |
 | `llama_cache` | cache root (default `~/.cache/llama.cpp`; tensors go to `rpc/`) |
 | `cache_max_bytes` | size limit of the tensor cache (optional); applied when `serve` starts and after each lease, least recently used files first |
+| `vram_reserve` | VRAM a GPU keeps for others, e.g. a desktop on that card: `{"default": "auto", "<pci_slot>": "3GiB"}` with bytes, `"NGiB"`, `"NMiB"`, `"N%"` or `"auto"` (2 GiB when a display is connected to the card, else 0) |
+| `lease_gpu` | PCI slot of the GPU the rpc-server uses, when the node has more than one (otherwise its only GPU) |
 | `server_path`, `server_sha256` | use an existing `rpc-server` binary instead of builds |
 | `toolchains` | named build settings a client can ask for: `{"NAME": {"cmake_args": [...], "env": {...}, "run_env": {...}}}`, e.g. a pinned HIP compiler and its device libraries; `run_env` is set for the server of a build made with it (e.g. `ROCBLAS_TENSILE_LIBPATH` for a static rocBLAS) |
 

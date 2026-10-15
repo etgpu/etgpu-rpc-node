@@ -123,14 +123,59 @@ function gpuUsers() {
 /// Changes on every boot of the node (Linux); null elsewhere.
 function bootId() { try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return null; } }
 
-function gpus() {
+// Tests point these at a fake tree; a node always reads the real /sys and /proc.
+const SYS = process.env.ETGPU_RPC_NODE_SYSFS || '';
+
+/// VRAM per process on each PCI device from the DRM fdinfo keys (drm-pdev, drm-memory-vram / drm-total-vram), as
+/// LocalAI's xsysinfo/drmfdinfo.go (MIT) reads them: one client counted once, a process we may not read is
+/// counted as unreadable (never as 0 bytes).
+function vramByProcess() {
+  const by = {}; let unreadable = 0;
+  let pids = []; try { pids = fs.readdirSync(`${SYS}/proc`).filter((n) => /^\d+$/.test(n)); } catch { return { by, unreadable }; }
+  for (const pid of pids) {
+    let fds; try { fds = fs.readdirSync(`${SYS}/proc/${pid}/fdinfo`); } catch { unreadable++; continue; }
+    const seen = new Set();
+    for (const fd of fds) {
+      let t; try { t = fs.readFileSync(`${SYS}/proc/${pid}/fdinfo/${fd}`, 'utf8'); } catch { continue; }
+      const kv = Object.fromEntries(t.split('\n').filter((l) => l.includes(':')).map((l) => [l.slice(0, l.indexOf(':')), l.slice(l.indexOf(':') + 1).trim()]));
+      const vram = kv['drm-memory-vram'] || kv['drm-total-vram'];
+      if (!kv['drm-pdev'] || !vram || seen.has(kv['drm-client-id'])) continue;
+      seen.add(kv['drm-client-id']);
+      const [n, unit] = vram.trim().split(/\s+/); const bytes = +n * ({ KiB: 1024, MiB: 2 ** 20, GiB: 2 ** 30 }[unit] || 1);
+      let comm = ''; try { comm = fs.readFileSync(`${SYS}/proc/${pid}/comm`, 'utf8').trim(); } catch {}
+      ((by[kv['drm-pdev']] ||= {})[pid] ||= { pid: +pid, comm, bytes: 0 }).bytes += bytes;
+    }
+  }
+  return { by, unreadable };
+}
+
+/// Bytes a GPU keeps for others (the node's config `vram_reserve`: {default, <pci_slot>}: bytes, "2GiB", "10%" or
+/// "auto" = 2 GiB with a display connected to the card, else 0).
+function reserveBytes(cfg, g) {
+  const spec = (cfg.vram_reserve || {})[g.pci_slot] ?? (cfg.vram_reserve || {}).default ?? 'auto';
+  if (spec === 'auto') return g.display ? 2 * 2 ** 30 : 0;
+  if (typeof spec === 'number') return spec;
+  const m = /^(\d+(?:\.\d+)?)\s*(%|GiB|MiB)$/.exec(String(spec));
+  if (!m) throw new Error(`vram_reserve ${JSON.stringify(spec)}: bytes, "NGiB", "NMiB", "N%" or "auto"`);
+  return Math.floor(m[2] === '%' ? (g.vram_total || 0) * m[1] / 100 : m[1] * (m[2] === 'GiB' ? 2 ** 30 : 2 ** 20));
+}
+
+function gpus(cfg = {}) {
   const out = [];
-  if (process.platform === 'linux') {
-    for (const c of fs.readdirSync('/sys/class/drm').filter((n) => /^card\d+$/.test(n))) {
-      const dev = `/sys/class/drm/${c}/device`; const r = (n) => { try { return fs.readFileSync(`${dev}/${n}`, 'utf8').trim(); } catch { return null; } };
+  if (process.platform === 'linux' || SYS) {
+    const drm = `${SYS}/sys/class/drm`; let cards = []; try { cards = fs.readdirSync(drm); } catch {}
+    const procs = vramByProcess();
+    for (const c of cards.filter((n) => /^card\d+$/.test(n))) {
+      const dev = `${drm}/${c}/device`; const r = (n) => { try { return fs.readFileSync(`${dev}/${n}`, 'utf8').trim(); } catch { return null; } };
       if (r('vendor') !== '0x1002') continue;
       // pci_slot (e.g. 0000:03:00.0) is stable across reboots; the card number is not.
-      out.push({ card: c, vendor: 'amd', pci_device: r('device'), pci_slot: (() => { try { return path.basename(fs.realpathSync(dev)); } catch { return null; } })(), vram_total: +r('mem_info_vram_total') || null, vram_used: +r('mem_info_vram_used') || null });
+      const slot = (() => { try { return path.basename(fs.realpathSync(dev)); } catch { return null; } })();
+      const outputs = cards.filter((n) => n.startsWith(`${c}-`))
+        .filter((n) => { try { return fs.readFileSync(`${drm}/${n}/status`, 'utf8').trim() === 'connected'; } catch { return false; } });
+      const g = { card: c, vendor: 'amd', pci_device: r('device'), pci_slot: slot, vram_total: +r('mem_info_vram_total') || null,
+        vram_used: +r('mem_info_vram_used') || null, display: outputs.length > 0, display_outputs: outputs.map((n) => n.slice(c.length + 1)),
+        vram_processes: Object.values(procs.by[slot] || {}), vram_unreadable_processes: procs.unreadable };
+      out.push(g);
     }
   }
   const nv = run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,pci.bus_id', '--format=csv,noheader,nounits']);
@@ -138,7 +183,17 @@ function gpus() {
     const [name, total, used, bus] = l.split(',').map((s) => s.trim());
     out.push({ vendor: 'nvidia', name, pci_slot: (bus || '').toLowerCase().replace(/^0000(?=[0-9a-f]{4}:)/, '') || null, vram_total: total * 2 ** 20, vram_used: used * 2 ** 20 });
   }
+  for (const g of out) {
+    g.vram_reserve = reserveBytes(cfg, g);
+    g.vram_available = g.vram_total == null ? null : Math.max(0, g.vram_total - g.vram_reserve);
+  }
   return out;
+}
+
+/// The GPU a lease's rpc-server uses: the node's `lease_gpu` (a PCI slot), else the node's only GPU.
+function leaseGpu(cfg) {
+  const all = gpus(cfg);
+  return cfg.lease_gpu ? all.find((g) => g.pci_slot === cfg.lease_gpu) : all.length === 1 ? all[0] : undefined;
 }
 
 function cacheDir(cfg) { return path.join(cfg.llama_cache || path.join(os.homedir(), '.cache', 'llama.cpp'), 'rpc'); }
@@ -330,6 +385,8 @@ async function attach(cfg, query, res) {
   const id = query.get('lease') || `lease-${Date.now()}`; const build = query.get('build') || ''; const model = query.get('model') || null;
   if (!ID_RE.test(id)) return refuse(res, 400, 'bad-lease-id', {});
   if (model !== null && !MODEL_RE.test(model)) return refuse(res, 400, 'bad-model', {});
+  const need = query.get('need_bytes') === null ? null : Number(query.get('need_bytes'));
+  if (need !== null && !(Number.isSafeInteger(need) && need > 0)) return refuse(res, 400, 'bad-need-bytes', {});
   let server, cwd, runEnv = {};
   if (cfg.server_path) { server = cfg.server_path; cwd = path.dirname(server);
     if (cfg.server_sha256 && sha256File(server) !== cfg.server_sha256) return refuse(res, 409, 'identity-mismatch', { server });
@@ -343,6 +400,20 @@ async function attach(cfg, query, res) {
     const r = runPreempt(e, 'stop'); l.stopped.push(e); send({ event: 'preempted', ...r });
   }
   const busy = gpuUsers(); if (busy.length) return endLease(l, 'gpu-in-use', send, res, { processes: busy });
+  if (need !== null) { // the client's model needs this much: refuse before rpc-server, with the services restored
+    let g, free = -1; const until = Date.now() + 15000; // a stopped service's VRAM is freed shortly after it exits
+    for (;;) {
+      g = leaseGpu(cfg); if (!g || g.vram_total == null || g.vram_used == null) break;
+      free = g.vram_total - g.vram_used - g.vram_reserve;
+      if (free >= need || Date.now() > until || l.state !== 'starting') break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (l.state !== 'starting') return;
+    if (!g || g.vram_total == null || g.vram_used == null) return endLease(l, 'vram-unknown', send, res, { need_bytes: need, lease_gpu: cfg.lease_gpu || null });
+    send({ event: 'vram', gpu: g.pci_slot, need_bytes: need, free_bytes: free, reserve_bytes: g.vram_reserve, display: g.display });
+    if (free < need) return endLease(l, 'vram-short', send, res, { need_bytes: need, free_bytes: free, reserve_bytes: g.vram_reserve,
+      display: g.display, processes: g.vram_processes });
+  }
   writeJson(p('state', 'lease.json'), { id, build, model, stopped: l.stopped.map((e) => e.name), started: l.started });
   const args = ['-H', '127.0.0.1', '-p', String(cfg.rpc_port), ...(cfg.device ? ['-d', cfg.device] : []), ...(cfg.cache === false ? [] : ['-c'])];
   const child = l.child = spawn(server, args, { cwd, env: { ...process.env, ...runEnv, LLAMA_CACHE: path.dirname(cacheDir(cfg)) }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -364,19 +435,37 @@ async function attach(cfg, query, res) {
   l.state = 'ready'; send({ event: 'ready', lease: id, build, relay_port: cfg.relay_port });
 }
 
-function endLease(l, reason, send, res, extra = {}) {
+/// Stop one child and wait for its exit: SIGTERM, then SIGKILL after `graceMs`. Null when there was none.
+function stopChild(child, graceMs = 10000) {
+  if (!child) return Promise.resolve(null);
+  const done = () => ({ code: child.exitCode, signal: child.signalCode, exited: child.exitCode !== null || child.signalCode !== null });
+  if (!alive(child)) return Promise.resolve(done());
+  return new Promise((resolve) => {
+    let forced = false;
+    const t = setTimeout(() => { forced = true; child.kill('SIGKILL'); setTimeout(() => resolve({ ...done(), forced }), 5000); }, graceMs);
+    child.once('exit', () => { clearTimeout(t); resolve({ ...done(), forced }); });
+    child.kill('SIGTERM');
+  });
+}
+
+/// End a lease. The release is checked: rpc-server and the relay have exited before the stopped services start
+/// again, and the record (`/postmortem`) says so (`release.confirmed`). The slot stays taken until then.
+async function endLease(l, reason, send, res, extra = {}) {
   if (l.state === 'released') return; const prior = l.state; l.state = 'released';
-  if (alive(l.relay)) l.relay.kill('SIGTERM');
-  if (alive(l.child)) l.child.kill('SIGTERM');
+  const [relayExit, serverExit] = await Promise.all([stopChild(l.relay), stopChild(l.child)]);
   const restored = restore(l);
+  const after = (() => { try { return leaseGpu(l.cfg); } catch { return undefined; } })();
+  const release = { server: serverExit, relay: relayExit, restored_ok: restored.every((r) => r.start === true),
+    gpu: after?.pci_slot ?? null, vram_used_after: after?.vram_used ?? null,
+    confirmed: [serverExit, relayExit].every((e) => e === null || e.exited) && restored.every((r) => r.start === true) };
   // ponytail: the index is written at the lease's end; a crash of serve itself loses that lease's attribution
   if (l.model && l.cache.hashes.size) { const idx = readCacheIndex(); idx[l.model] = [...(idx[l.model] || []), ...l.cache.hashes]; saveCacheIndex(idx, cacheFiles(cacheDir(l.cfg))); }
   const trimmed = cacheTrim(l.cfg); // rpc-server got SIGTERM above; a file it was still writing is not yet under its hash
   const record = { lease: l.id, build: l.build, model: l.model, reason, prior_state: prior, exit: l.exit || null, started: l.started, ended: Date.now(),
-    restored, cache: { ...cacheCounts(l.cache), trimmed }, server_log: (l.child?.logText || '').split('\n').slice(-50), ...extra };
+    restored, release, cache: { ...cacheCounts(l.cache), trimmed }, server_log: (l.child?.logText || '').split('\n').slice(-50), ...extra };
   writeJson(p('state', 'history', `${l.id}.json`), record); fs.rmSync(p('state', 'lease.json'), { force: true });
   lease = null;
-  if (!res.writableEnded) { try { send({ event: 'released', reason, restored, ...extra }); res.end(); } catch {} }
+  if (!res.writableEnded) { try { send({ event: 'released', reason, restored, release, ...extra }); res.end(); } catch {} }
 }
 
 function refuse(res, code, why, detail) { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify({ schema: SCHEMA, ok: false, refused: why, detail }) + '\n'); }
@@ -398,6 +487,7 @@ function serve() {
   if (!cfg) die(`no ${p('config.json')} (see README)`);
   if (!cfg.port || !cfg.rpc_port || !cfg.relay_port) die('config needs port, relay_port and rpc_port');
   if (run(['socat', '-V']).status !== 0) die('socat is required');
+  for (const spec of Object.values(cfg.vram_reserve || {})) reserveBytes({ vram_reserve: { default: spec } }, { vram_total: 0 }); // a bad reserve fails at start
   recoverStaleLease(cfg);
   cacheTrim(cfg);
   const t = (n) => fs.readFileSync(p('tls', n));
@@ -405,7 +495,7 @@ function serve() {
     const url = new URL(req.url, 'https://node'); const q = url.searchParams;
     const ok = (v) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ schema: SCHEMA, ok: true, ...v }) + '\n'); };
     try {
-      if (url.pathname === '/caps') return ok({ node: os.hostname(), platform: process.platform, boot_id: bootId(), gpus: gpus(), gpu_processes: gpuUsers(), builds: builds(),
+      if (url.pathname === '/caps') return ok({ node: os.hostname(), platform: process.platform, boot_id: bootId(), gpus: gpus(cfg), gpu_processes: gpuUsers(), builds: builds(),
         lease: lease && { id: lease.id, state: lease.state, model: lease.model, cache: cacheCounts(lease.cache) }, cache: cacheSummary(cfg) });
       if (url.pathname === '/status') return ok({ lease: lease && { id: lease.id, build: lease.build, model: lease.model, state: lease.state, started: lease.started, cache: cacheCounts(lease.cache) } });
       if (url.pathname === '/builds') return ok({ builds: builds() });
@@ -443,7 +533,7 @@ function serve() {
   });
   api.on('tlsClientError', () => {}); // unauthenticated clients are dropped by TLS itself
   api.listen(cfg.port, cfg.host || '0.0.0.0', () => console.error(`etgpu-rpc-node: control on ${cfg.host || '0.0.0.0'}:${cfg.port}, relay on :${cfg.relay_port} during a lease, rpc-server on 127.0.0.1:${cfg.rpc_port}`));
-  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { if (lease) endLease(lease, 'serve-stopped', () => {}, { writableEnded: true }); process.exit(0); });
+  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { if (lease) await endLease(lease, 'serve-stopped', () => {}, { writableEnded: true }); process.exit(0); });
 }
 
 // ------------------------------------------------------------------------------------------------ client side
