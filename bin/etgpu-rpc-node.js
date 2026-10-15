@@ -9,7 +9,9 @@
 //
 // The control API is HTTPS with client certificates (Node.js). The data path is socat on both ends:
 // during a lease the node runs `socat OPENSSL-LISTEN:relay_port,verify=1 -> TCP:127.0.0.1:rpc_port` and the
-// client runs `socat TCP-LISTEN:127.0.0.1:local -> OPENSSL:node:relay_port` with the same CA.
+// client runs `socat TCP-LISTEN:127.0.0.1:local -> OPENSSL:node:relay_port` with the same CA. Every socket is
+// nodelay: ggml-rpc sends replyless commands (set_tensor) followed by small ones, and Nagle with delayed ACKs
+// would hold those for tens of milliseconds per token.
 // rpc-server itself only ever listens on 127.0.0.1. A lease lasts exactly as long as the client's /attach
 // request stays open; closing it stops rpc-server and the relay, and restarts the services it preempted.
 'use strict';
@@ -271,8 +273,8 @@ async function attach(cfg, query, res) {
   if (l.state !== 'starting') return; // the client left or the server exited meanwhile
   if (!up) return endLease(l, 'server-did-not-listen', send, res, { log: child.logText.split('\n').slice(-20) });
   const t = (n) => p('tls', n);
-  const relay = await startSocat([`OPENSSL-LISTEN:${cfg.relay_port},bind=${cfg.host || '0.0.0.0'},reuseaddr,fork,cert=${t('server.pem')},key=${t('server.key')},cafile=${t('ca.pem')},verify=1`,
-    `TCP:127.0.0.1:${cfg.rpc_port}`], 'relay');
+  const relay = await startSocat([`OPENSSL-LISTEN:${cfg.relay_port},bind=${cfg.host || '0.0.0.0'},reuseaddr,fork,nodelay,cert=${t('server.pem')},key=${t('server.key')},cafile=${t('ca.pem')},verify=1`,
+    `TCP:127.0.0.1:${cfg.rpc_port},nodelay`], 'relay');
   l.relay = relay.child;
   if (l.state !== 'starting') { if (alive(relay.child)) relay.child.kill('SIGTERM'); return; }
   if (!relay.ok) return endLease(l, 'relay-did-not-listen', send, res, { log: relay.child.logText.split('\n').slice(-20) });
@@ -404,8 +406,8 @@ async function connect(argv) {
     if (v.event === 'server-exited' || v.event === 'relay-exited') exited = true;
     if (v.event === 'ready' && !relay) {
       relay = {};
-      const r = await startSocat([`TCP-LISTEN:${local},bind=127.0.0.1,reuseaddr,fork`,
-        `OPENSSL:${o.host}:${v.relay_port},cert=${c('client.pem')},key=${c('client.key')},cafile=${c('ca.pem')},verify=1`], 'local');
+      const r = await startSocat([`TCP-LISTEN:${local},bind=127.0.0.1,reuseaddr,fork,nodelay`,
+        `OPENSSL:${o.host}:${v.relay_port},nodelay,cert=${c('client.pem')},key=${c('client.key')},cafile=${c('ca.pem')},verify=1`], 'local');
       relay = r.child;
       console.log(JSON.stringify(r.ok ? { schema: SCHEMA, event: 'local-endpoint', endpoint: `127.0.0.1:${local}` }
         : { schema: SCHEMA, event: 'local-endpoint-failed', log: r.child.logText.split('\n').slice(-5) }));
