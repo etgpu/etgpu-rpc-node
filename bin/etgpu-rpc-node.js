@@ -3,8 +3,9 @@
 // behind mutual TLS. Node.js standard library only; openssl is used once, by `init`, to make certificates.
 //
 // On the GPU node:   etgpu-rpc-node init --name NODE_HOSTNAME [--ip ADDR ...]   then   etgpu-rpc-node serve
-// On the client:     etgpu-rpc-node connect HOST:PORT --build ID [--lease ID] [--local 50052]
+// On the client:     etgpu-rpc-node connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local 50052]
 //                    etgpu-rpc-node call HOST:PORT caps | status | builds | cache | cache-verify | postmortem LEASE
+//                                              | cache-delete MODEL | cache-delete --unattributed
 //                                              | prepare REF BACKEND [--sha256 ARCHIVE_SHA] [--patches FILE...] [--toolchain NAME]
 //
 // The control API is HTTPS with client certificates (Node.js). The data path is socat on both ends:
@@ -37,6 +38,7 @@ const sha256File = (f) => crypto.createHash('sha256').update(fs.readFileSync(f))
 const run = (argv, opts = {}) => spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', ...opts });
 const die = (msg) => { console.error(`etgpu-rpc-node: ${msg}`); process.exit(2); };
 const ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const MODEL_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function fnv1a(hash, buf) { // FNV-1a 64, as ggml-rpc names its cache files
   for (const b of buf) { hash ^= BigInt(b); hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn; }
@@ -146,6 +148,83 @@ function cacheFiles(dir) {
   return names.filter((n) => /^[0-9a-f]{16}$/.test(n)).map((n) => { const s = fs.statSync(path.join(dir, n)); return { hash: n, bytes: s.size, mtime: Math.floor(s.mtimeMs / 1000) }; });
 }
 
+// Which model (the name a client gives with its lease) read or wrote each cache file: { model: [hash, ...] }.
+// A file's mtime is its last use (a cache hit touches it), so the size limit removes the least recently used first.
+const cacheIndexFile = () => p('state', 'cache-models.json');
+const readCacheIndex = () => readJson(cacheIndexFile(), {});
+
+/// Drop hashes no longer on disk and models left with none, then save.
+function saveCacheIndex(idx, files) {
+  const present = new Set(files.map((f) => f.hash)); const out = {};
+  for (const [m, hs] of Object.entries(idx)) { const keep = [...new Set(hs)].filter((h) => present.has(h)); if (keep.length) out[m] = keep; }
+  writeJson(cacheIndexFile(), out); return out;
+}
+
+/// Totals, the configured limit and a per-model breakdown (a file shared by models counts in each).
+function cacheSummary(cfg) {
+  const files = cacheFiles(cacheDir(cfg)); const byHash = new Map(files.map((f) => [f.hash, f])); const idx = readCacheIndex();
+  const owned = new Set(); const models = [];
+  for (const [model, hs] of Object.entries(idx)) {
+    const mine = [...new Set(hs)].map((h) => byHash.get(h)).filter(Boolean); mine.forEach((f) => owned.add(f.hash));
+    if (mine.length) models.push({ model, files: mine.length, bytes: mine.reduce((a, f) => a + f.bytes, 0), last_used: Math.max(...mine.map((f) => f.mtime)) });
+  }
+  const rest = files.filter((f) => !owned.has(f.hash));
+  return { dir: cacheDir(cfg), files: files.length, bytes: files.reduce((a, f) => a + f.bytes, 0), limit_bytes: cfg.cache_max_bytes || null,
+    models: models.sort((a, b) => b.last_used - a.last_used), unattributed: { files: rest.length, bytes: rest.reduce((a, f) => a + f.bytes, 0) } };
+}
+
+/// Remove one model's files (those no other model also uses) or, with model null, the files no model claims.
+function cacheDelete(cfg, model) {
+  const dir = cacheDir(cfg); const idx = readCacheIndex();
+  if (model !== null && !idx[model]) return null;
+  const others = new Set(Object.entries(idx).filter(([m]) => m !== model).flatMap(([, hs]) => hs));
+  const mine = model === null ? null : new Set(idx[model]);
+  const removed = { files: 0, bytes: 0 }; let shared = 0;
+  for (const f of cacheFiles(dir)) {
+    if (mine ? !mine.has(f.hash) : others.has(f.hash)) continue;
+    if (others.has(f.hash)) { shared++; continue; }
+    fs.rmSync(path.join(dir, f.hash), { force: true }); removed.files++; removed.bytes += f.bytes;
+  }
+  if (model !== null) delete idx[model];
+  saveCacheIndex(idx, cacheFiles(dir));
+  return { model, removed, kept_shared: shared };
+}
+
+/// Keep the cache within cfg.cache_max_bytes by removing the least recently used files. Never during a lease.
+function cacheTrim(cfg) {
+  const dir = cacheDir(cfg); const files = cacheFiles(dir).sort((a, b) => a.mtime - b.mtime);
+  let total = files.reduce((a, f) => a + f.bytes, 0); const removed = { files: 0, bytes: 0 };
+  if (cfg.cache_max_bytes > 0) for (const f of files) {
+    if (total <= cfg.cache_max_bytes) break;
+    fs.rmSync(path.join(dir, f.hash), { force: true }); total -= f.bytes; removed.files++; removed.bytes += f.bytes;
+  }
+  if (removed.files) saveCacheIndex(readCacheIndex(), cacheFiles(dir));
+  return removed;
+}
+
+// rpc-server -c logs each tensor it saved (a miss: the client sent it) and, with the line HIT_LOG (a small
+// ggml-rpc patch, see README), each one it loaded from the cache (a hit: the client sent only its hash).
+const HIT_LOG = "] loaded from cache '";
+const CACHE_LINE = /\] (saved to|loaded from cache) '([^']*?([0-9a-f]{16}))'/;
+
+/// Whether the server logs cache hits: one of its rpc binaries carries the line. If not, hits are not counted (null).
+function logsHits(server) {
+  const dir = path.dirname(server); let names = []; try { names = fs.readdirSync(dir); } catch { return false; }
+  return names.filter((n) => /rpc/.test(n)).some((n) => { try { const f = path.join(dir, n); return fs.statSync(f).size < 256 << 20 && fs.readFileSync(f).includes(HIT_LOG); } catch { return false; } });
+}
+
+/// Count one rpc-server log line into the lease's cache record.
+function cacheLine(l, line) {
+  const m = CACHE_LINE.exec(line); if (!m) return;
+  const f = path.join(cacheDir(l.cfg), m[3]); let bytes = 0; try { bytes = fs.statSync(f).size; } catch {}
+  const c = l.cache; c.hashes.add(m[3]);
+  if (m[1] === 'saved to') { c.misses++; c.miss_bytes += bytes; return; }
+  if (c.hits === null) return;
+  c.hits++; c.hit_bytes += bytes;
+  try { const now = new Date(); fs.utimesSync(f, now, now); } catch {} // its last use, for the size limit
+}
+const cacheCounts = (c) => ({ model: c.model, hits: c.hits, hit_bytes: c.hits === null ? null : c.hit_bytes, misses: c.misses, miss_bytes: c.miss_bytes });
+
 // ------------------------------------------------------------------------------------------------ builds
 
 function builds() {
@@ -248,25 +327,28 @@ function waitListening(port, child, ms) {
 async function attach(cfg, query, res) {
   const send = (v) => res.write(JSON.stringify({ schema: SCHEMA, ...v }) + '\n');
   if (lease) return refuse(res, 409, 'busy', { lease: lease.id, state: lease.state });
-  const id = query.get('lease') || `lease-${Date.now()}`; const build = query.get('build') || '';
+  const id = query.get('lease') || `lease-${Date.now()}`; const build = query.get('build') || ''; const model = query.get('model') || null;
   if (!ID_RE.test(id)) return refuse(res, 400, 'bad-lease-id', {});
+  if (model !== null && !MODEL_RE.test(model)) return refuse(res, 400, 'bad-model', {});
   let server, cwd, runEnv = {};
   if (cfg.server_path) { server = cfg.server_path; cwd = path.dirname(server);
     if (cfg.server_sha256 && sha256File(server) !== cfg.server_sha256) return refuse(res, 409, 'identity-mismatch', { server });
   } else { const b = verifiedBuild(build); if (!b.ident) return refuse(res, 409, 'build', b); server = path.join(b.dir, b.ident.server); cwd = b.dir;
     runEnv = (cfg.toolchains || {})[b.ident.toolchain]?.run_env || {}; }
-  const l = lease = { id, build, stopped: [], state: 'starting', started: Date.now() };
+  const l = lease = { id, build, model, cfg, stopped: [], state: 'starting', started: Date.now(),
+    cache: { model, hits: cfg.cache === false || !logsHits(server) ? null : 0, hit_bytes: 0, misses: 0, miss_bytes: 0, hashes: new Set() } };
   res.writeHead(200, { 'content-type': 'application/x-ndjson' });
   res.on('close', () => endLease(l, ['server-exited', 'relay-exited'].includes(l.state) ? l.state : 'client-closed', send, res));
   for (const e of cfg.preempt || []) if (run(e.active).status === 0) {
     const r = runPreempt(e, 'stop'); l.stopped.push(e); send({ event: 'preempted', ...r });
   }
   const busy = gpuUsers(); if (busy.length) return endLease(l, 'gpu-in-use', send, res, { processes: busy });
-  writeJson(p('state', 'lease.json'), { id, build, stopped: l.stopped.map((e) => e.name), started: l.started });
+  writeJson(p('state', 'lease.json'), { id, build, model, stopped: l.stopped.map((e) => e.name), started: l.started });
   const args = ['-H', '127.0.0.1', '-p', String(cfg.rpc_port), ...(cfg.device ? ['-d', cfg.device] : []), ...(cfg.cache === false ? [] : ['-c'])];
   const child = l.child = spawn(server, args, { cwd, env: { ...process.env, ...runEnv, LLAMA_CACHE: path.dirname(cacheDir(cfg)) }, stdio: ['ignore', 'pipe', 'pipe'] });
-  child.logText = '';
-  const onData = (d) => { const s = d.toString(); child.logText = (child.logText + s).slice(-20000); };
+  child.logText = ''; let partial = '';
+  const onData = (d) => { const s = d.toString(); child.logText = (child.logText + s).slice(-20000);
+    const ls = (partial + s).split('\n'); partial = ls.pop().slice(-4096); for (const line of ls) cacheLine(l, line); };
   child.stdout.on('data', onData); child.stderr.on('data', onData);
   child.on('exit', (code, signal) => { if (l.state !== 'released') { l.state = 'server-exited'; l.exit = { code, signal }; send({ event: 'server-exited', code, signal }); res.end(); } });
   const up = await waitListening(cfg.rpc_port, child, 60000);
@@ -287,8 +369,11 @@ function endLease(l, reason, send, res, extra = {}) {
   if (alive(l.relay)) l.relay.kill('SIGTERM');
   if (alive(l.child)) l.child.kill('SIGTERM');
   const restored = restore(l);
-  const record = { lease: l.id, build: l.build, reason, prior_state: prior, exit: l.exit || null, started: l.started, ended: Date.now(),
-    restored, server_log: (l.child?.logText || '').split('\n').slice(-50), ...extra };
+  // ponytail: the index is written at the lease's end; a crash of serve itself loses that lease's attribution
+  if (l.model && l.cache.hashes.size) { const idx = readCacheIndex(); idx[l.model] = [...(idx[l.model] || []), ...l.cache.hashes]; saveCacheIndex(idx, cacheFiles(cacheDir(l.cfg))); }
+  const trimmed = cacheTrim(l.cfg); // rpc-server got SIGTERM above; a file it was still writing is not yet under its hash
+  const record = { lease: l.id, build: l.build, model: l.model, reason, prior_state: prior, exit: l.exit || null, started: l.started, ended: Date.now(),
+    restored, cache: { ...cacheCounts(l.cache), trimmed }, server_log: (l.child?.logText || '').split('\n').slice(-50), ...extra };
   writeJson(p('state', 'history', `${l.id}.json`), record); fs.rmSync(p('state', 'lease.json'), { force: true });
   lease = null;
   if (!res.writableEnded) { try { send({ event: 'released', reason, restored, ...extra }); res.end(); } catch {} }
@@ -314,20 +399,28 @@ function serve() {
   if (!cfg.port || !cfg.rpc_port || !cfg.relay_port) die('config needs port, relay_port and rpc_port');
   if (run(['socat', '-V']).status !== 0) die('socat is required');
   recoverStaleLease(cfg);
+  cacheTrim(cfg);
   const t = (n) => fs.readFileSync(p('tls', n));
   const api = https.createServer({ key: t('server.key'), cert: t('server.pem'), ca: t('ca.pem'), requestCert: true, rejectUnauthorized: true }, async (req, res) => {
     const url = new URL(req.url, 'https://node'); const q = url.searchParams;
     const ok = (v) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ schema: SCHEMA, ok: true, ...v }) + '\n'); };
     try {
       if (url.pathname === '/caps') return ok({ node: os.hostname(), platform: process.platform, boot_id: bootId(), gpus: gpus(), gpu_processes: gpuUsers(), builds: builds(),
-        lease: lease && { id: lease.id, state: lease.state }, cache: { dir: cacheDir(cfg), files: cacheFiles(cacheDir(cfg)).length } });
-      if (url.pathname === '/status') return ok({ lease: lease && { id: lease.id, build: lease.build, state: lease.state, started: lease.started } });
+        lease: lease && { id: lease.id, state: lease.state, model: lease.model, cache: cacheCounts(lease.cache) }, cache: cacheSummary(cfg) });
+      if (url.pathname === '/status') return ok({ lease: lease && { id: lease.id, build: lease.build, model: lease.model, state: lease.state, started: lease.started, cache: cacheCounts(lease.cache) } });
       if (url.pathname === '/builds') return ok({ builds: builds() });
-      if (url.pathname === '/cache') { const f = cacheFiles(cacheDir(cfg)); return ok({ dir: cacheDir(cfg), files: f, bytes: f.reduce((a, b) => a + b.bytes, 0) }); }
+      if (url.pathname === '/cache') return ok({ ...cacheSummary(cfg), files: cacheFiles(cacheDir(cfg)) });
+      if (url.pathname === '/cache-delete' && req.method === 'POST') {
+        if (lease) return refuse(res, 409, 'busy', { lease: lease.id });
+        const model = q.get('unattributed') === '1' ? null : q.get('model') || '';
+        if (model !== null && !MODEL_RE.test(model)) return refuse(res, 400, 'bad-model', {});
+        const r = cacheDelete(cfg, model); return r ? ok(r) : refuse(res, 404, 'no-model', { model });
+      }
       if (url.pathname === '/cache-verify' && req.method === 'POST') {
         if (lease) return refuse(res, 409, 'busy', { lease: lease.id });
         const dir = cacheDir(cfg); const removed = []; let verified = 0;
         for (const f of cacheFiles(dir)) { if (fileFnv(path.join(dir, f.hash)) === f.hash) verified++; else { fs.rmSync(path.join(dir, f.hash)); removed.push(f); } }
+        saveCacheIndex(readCacheIndex(), cacheFiles(dir));
         return ok({ dir, verified, removed });
       }
       if (url.pathname === '/postmortem') { const r = ID_RE.test(q.get('lease') || '') && readJson(p('state', 'history', `${q.get('lease')}.json`));
@@ -379,6 +472,7 @@ async function call(argv) {
   const [hostport, verb, ...rest] = argv;
   const routes = { caps: ['GET', '/caps'], status: ['GET', '/status'], builds: ['GET', '/builds'], cache: ['GET', '/cache'], 'cache-verify': ['POST', '/cache-verify'],
     prepare: ['POST', ''],
+    'cache-delete': ['POST', `/cache-delete?${new URLSearchParams(rest[0] === '--unattributed' ? { unattributed: '1' } : { model: rest[0] || '' })}`],
     postmortem: ['GET', `/postmortem?lease=${encodeURIComponent(rest[0] || '')}`] };
   if (!routes[verb]) die(`unknown verb ${verb}`);
   let body;
@@ -397,11 +491,11 @@ async function call(argv) {
 /// Hold a lease and forward 127.0.0.1:LOCAL to the node's rpc-server through socat over mutual TLS, until interrupted.
 async function connect(argv) {
   const hostport = argv[0]; const build = opt(argv, '--build') || ''; const local = +(opt(argv, '--local') || 50052);
-  const leaseId = opt(argv, '--lease') || `${os.hostname().split('.')[0]}-${Date.now()}`;
+  const leaseId = opt(argv, '--lease') || `${os.hostname().split('.')[0]}-${Date.now()}`; const model = opt(argv, '--model');
   const o = clientTls(hostport); let relay = null; let exited = false;
   if (run(['socat', '-V']).status !== 0) die('socat is required');
   const c = (n) => p('client', n);
-  const code = await request(hostport, 'GET', `/attach?${new URLSearchParams({ lease: leaseId, build })}`, async (l) => {
+  const code = await request(hostport, 'GET', `/attach?${new URLSearchParams({ lease: leaseId, build, ...(model ? { model } : {}) })}`, async (l) => {
     console.log(l); let v; try { v = JSON.parse(l); } catch { return; }
     if (v.event === 'server-exited' || v.event === 'relay-exited') exited = true;
     if (v.event === 'ready' && !relay) {
@@ -425,7 +519,7 @@ function opt(argv, name) { const i = argv.indexOf(name); return i >= 0 ? argv[i 
 const [cmd, ...argv] = process.argv.slice(2);
 const commands = { init: () => init(argv), serve, call: () => call(argv), connect: () => connect(argv) };
 if (!commands[cmd]) {
-  console.error('usage: etgpu-rpc-node init [--name HOST] [--ip ADDR]... | serve | call HOST:PORT VERB [ARGS] | connect HOST:PORT --build ID [--lease ID] [--local PORT]');
+  console.error('usage: etgpu-rpc-node init [--name HOST] [--ip ADDR]... | serve | call HOST:PORT VERB [ARGS] | connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local PORT]');
   process.exit(2);
 }
 Promise.resolve(commands[cmd]()).catch((e) => die(e.message));

@@ -15,7 +15,8 @@ behind **mutual TLS** and runs it only while a client holds a lease:
 - A lease is one open connection. While it lasts, `rpc-server` runs and services you list (another
   `llama-server`, ComfyUI, …) are stopped; when it ends, `rpc-server` stops and those services start again.
 - Builds come from upstream release tags, with the sha256 of every binary recorded and checked before each start.
-- `rpc-server`'s tensor cache can be listed and verified (files whose content no longer matches their hash are removed).
+- `rpc-server`'s tensor cache can be listed and verified (files whose content no longer matches their hash are removed),
+  kept under a size limit (least recently used first), and deleted per model; each lease records its cache hits and misses.
 
 Requirements: Node.js 18 or later and socat on both machines, `openssl` (once, for certificates), and on the GPU
 node the usual llama.cpp build tools (`curl`, `tar`, `cmake`, a compiler and your GPU SDK: ROCm, CUDA or Vulkan).
@@ -61,6 +62,7 @@ Write `~/.config/etgpu-rpc-node/config.json`:
 | `build_jobs` | parallel jobs for `prepare` (default: half the CPUs) |
 | `preempt` | services to stop for a lease and start again after it; each command is an argv array, never a shell string |
 | `llama_cache` | cache root (default `~/.cache/llama.cpp`; tensors go to `rpc/`) |
+| `cache_max_bytes` | size limit of the tensor cache (optional); applied when `serve` starts and after each lease, least recently used files first |
 | `server_path`, `server_sha256` | use an existing `rpc-server` binary instead of builds |
 | `toolchains` | named build settings a client can ask for: `{"NAME": {"cmake_args": [...], "env": {...}, "run_env": {...}}}`, e.g. a pinned HIP compiler and its device libraries; `run_env` is set for the server of a build made with it (e.g. `ROCBLAS_TENSILE_LIBPATH` for a static rocBLAS) |
 
@@ -99,7 +101,22 @@ changed build, GPU still in use). The client must use the same llama.cpp version
 version is checked at connect).
 
 Other verbs: `status`, `builds`, `cache`, `cache-verify` (refused during a lease), `postmortem LEASE`
-(how a lease ended: exit code or signal, the last server log lines, which services were restarted).
+(how a lease ended: exit code or signal, the last server log lines, which services were restarted, cache hits/misses).
+
+### Tensor cache
+
+ggml-rpc clients send the hash of each tensor over 10 MB first; when `rpc-server -c` has a file of that hash the
+tensor itself is not transferred. `connect --model NAME` names the model a lease loads (letters, digits, `.`, `_`,
+`:`, `-`); the cache files the lease's server read or wrote are then attributed to NAME. `caps` and `cache` show the
+total, the limit and the size per model (a file used by two models counts in both) plus the files no model claims;
+`postmortem` and, during a lease, `caps`/`status` show `hits`, `misses` and their bytes.
+
+- `cache-delete NAME` removes the files of one model except those another model also uses (refused during a lease).
+- `cache-delete --unattributed` removes the files no model claims (for example, those from before this version).
+
+Misses come from rpc-server's own `saved to` log line. Hits need one more log line in `get_cached_file`, after the
+file has been read, which upstream does not have yet: `GGML_LOG_INFO("[%s] loaded from cache '%s'\n", __func__,
+cache_file.string().c_str());`. A server without it reports `hits: null` (not counted), never 0.
 
 ## Security notes
 
@@ -113,7 +130,7 @@ Other verbs: `status`, `builds`, `cache`, `cache-verify` (refused during a lease
 ## Test
 
 ```sh
-npm test     # end-to-end with a fake rpc-server: certificates, lease, relay, refusals, restore, cache verify
+npm test     # end-to-end with a fake rpc-server: certificates, lease, relay, refusals, restore, cache verify/limit/delete
 ```
 
 ## License
