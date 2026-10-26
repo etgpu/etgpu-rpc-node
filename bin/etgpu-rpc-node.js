@@ -8,6 +8,8 @@
 //                    etgpu-rpc-node call HOST:PORT caps | status | builds | cache | cache-verify | postmortem LEASE
 //                                              | cache-delete MODEL | cache-delete --unattributed
 //                                              | prepare REF BACKEND [--sha256 ARCHIVE_SHA] [--patches FILE...] [--toolchain NAME]
+//                    etgpu-rpc-node image HOST:PORT --model NAME --prompt-file FILE --out FILE.png [--negative-file FILE]
+//                                              [--seed N] [--steps N] [--cfg X] [--width N] [--height N] [--count N]
 //
 // The control API is HTTPS with client certificates (Node.js). The data path is socat on both ends:
 // during a lease the node runs `socat OPENSSL-LISTEN:relay_port,verify=1 -> TCP:127.0.0.1:rpc_port` and the
@@ -16,6 +18,8 @@
 // would hold those for tens of milliseconds per token.
 // rpc-server itself only ever listens on 127.0.0.1. A lease lasts exactly as long as the client's /attach
 // request stays open; closing it stops rpc-server and the relay, and restarts the services it preempted.
+// An image lease (/attach?image=NAME) runs stable-diffusion.cpp's sd-server for one of the node's `images` instead,
+// also on 127.0.0.1 only, reached through /image/* on the control API (no relay).
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -403,8 +407,15 @@ async function attach(cfg, query, res) {
   if (model !== null && !MODEL_RE.test(model)) return refuse(res, 400, 'bad-model', {});
   const need = query.get('need_bytes') === null ? null : Number(query.get('need_bytes'));
   if (need !== null && !(Number.isSafeInteger(need) && need > 0)) return refuse(res, 400, 'bad-need-bytes', {});
+  const imageName = query.get('image'); const image = imageName === null ? null : (cfg.images || {})[imageName];
+  if (imageName !== null && (!MODEL_RE.test(imageName) || !image)) return refuse(res, 404, 'no-image-model', { image: imageName });
+  if (image && (!cfg.image_port || !image.server_path || !image.server_sha256 || !Array.isArray(image.args) || !image.args.every((a) => typeof a === 'string')))
+    return refuse(res, 409, 'image-config', { image: imageName, need: 'image_port, and server_path, server_sha256 and args (strings) for the image' });
   let server, cwd, runEnv = {};
-  if (cfg.server_path) { server = cfg.server_path; cwd = path.dirname(server);
+  if (image) { server = image.server_path; cwd = path.dirname(server);
+    let got = null; try { got = sha256File(server); } catch {}
+    if (got !== image.server_sha256) return refuse(res, 409, 'identity-mismatch', { server, want: image.server_sha256, got });
+  } else if (cfg.server_path) { server = cfg.server_path; cwd = path.dirname(server);
     if (cfg.server_sha256 && sha256File(server) !== cfg.server_sha256) return refuse(res, 409, 'identity-mismatch', { server });
   } else { const b = verifiedBuild(build); if (!b.ident) return refuse(res, 409, 'build', b); server = path.join(b.dir, b.ident.server); cwd = b.dir;
     runEnv = (cfg.toolchains || {})[b.ident.toolchain]?.run_env || {}; }
@@ -412,8 +423,8 @@ async function attach(cfg, query, res) {
   // ponytail: a job submitted between this check and the stop below is interrupted by the stop
   const working = (cfg.preempt || []).filter((e) => e.busy && run(e.active).status === 0 && run(e.busy).status === 0).map((e) => e.name);
   if (working.length) return refuse(res, 409, 'service-busy', { services: working });
-  const l = lease = { id, build, model, cfg, stopped: [], state: 'starting', started: Date.now(),
-    cache: { model, hits: cfg.cache === false || !logsHits(server) ? null : 0, hit_bytes: 0, misses: 0, miss_bytes: 0, hashes: new Set() } };
+  const l = lease = { id, build: image ? null : build, model, image: imageName, secrets: new Set(), cfg, stopped: [], state: 'starting', started: Date.now(),
+    cache: { model, hits: image || cfg.cache === false || !logsHits(server) ? null : 0, hit_bytes: 0, misses: 0, miss_bytes: 0, hashes: new Set() } };
   res.writeHead(200, { 'content-type': 'application/x-ndjson' });
   res.on('close', () => endLease(l, ['server-exited', 'relay-exited'].includes(l.state) ? l.state : 'client-closed', send, res));
   for (const e of cfg.preempt || []) if (run(e.active).status === 0) {
@@ -434,8 +445,9 @@ async function attach(cfg, query, res) {
     if (free < need) return endLease(l, 'vram-short', send, res, { need_bytes: need, free_bytes: free, reserve_bytes: g.vram_reserve,
       display: g.display, processes: g.vram_processes });
   }
-  writeJson(p('state', 'lease.json'), { id, build, model, stopped: l.stopped.map((e) => e.name), started: l.started });
-  const args = ['-H', '127.0.0.1', '-p', String(cfg.rpc_port), ...(cfg.device ? ['-d', cfg.device] : []), ...(cfg.cache === false ? [] : ['-c'])];
+  writeJson(p('state', 'lease.json'), { id, build: l.build, model, image: imageName, stopped: l.stopped.map((e) => e.name), started: l.started });
+  const args = image ? [...image.args, '--listen-ip', '127.0.0.1', '--listen-port', String(cfg.image_port)]
+    : ['-H', '127.0.0.1', '-p', String(cfg.rpc_port), ...(cfg.device ? ['-d', cfg.device] : []), ...(cfg.cache === false ? [] : ['-c'])];
   const child = l.child = spawn(server, args, { cwd, env: { ...process.env, ...runEnv, LLAMA_CACHE: path.dirname(cacheDir(cfg)) }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.logText = ''; let partial = '';
   // a Mac node does not idle-sleep while it serves a lease; caffeinate ends with rpc-server
@@ -444,9 +456,11 @@ async function attach(cfg, query, res) {
     const ls = (partial + s).split('\n'); partial = ls.pop().slice(-4096); for (const line of ls) cacheLine(l, line); };
   child.stdout.on('data', onData); child.stderr.on('data', onData);
   child.on('exit', (code, signal) => { if (l.state !== 'released') { l.state = 'server-exited'; l.exit = { code, signal }; send({ event: 'server-exited', code, signal }); res.end(); } });
-  const up = await waitListening(cfg.rpc_port, child, 60000);
+  // sd-server listens only after its model has loaded, which takes much longer than rpc-server's start
+  const up = await waitListening(image ? cfg.image_port : cfg.rpc_port, child, image ? (image.load_timeout_s || 600) * 1000 : 60000);
   if (l.state !== 'starting') return; // the client left or the server exited meanwhile
-  if (!up) return endLease(l, 'server-did-not-listen', send, res, { log: child.logText.split('\n').slice(-20) });
+  if (!up) return endLease(l, 'server-did-not-listen', send, res, { log: redact(l, child.logText.split('\n').slice(-20)) });
+  if (image) { l.state = 'ready'; return send({ event: 'ready', lease: id, image: imageName }); }
   const t = (n) => p('tls', n);
   const relay = await startSocat([`OPENSSL-LISTEN:${cfg.relay_port},bind=${cfg.host || '0.0.0.0'},reuseaddr,fork,nodelay,cert=${t('server.pem')},key=${t('server.key')},cafile=${t('ca.pem')},verify=1`,
     `TCP:127.0.0.1:${cfg.rpc_port},nodelay`], 'relay', (c) => { l.relay = c; });
@@ -483,10 +497,91 @@ async function endLease(l, reason, send, res, extra = {}) {
   if (l.model && l.cache.hashes.size) { const idx = readCacheIndex(); idx[l.model] = [...(idx[l.model] || []), ...l.cache.hashes]; saveCacheIndex(idx, cacheFiles(cacheDir(l.cfg))); }
   const trimmed = cacheTrim(l.cfg); // rpc-server got SIGTERM above; a file it was still writing is not yet under its hash
   const record = { lease: l.id, build: l.build, model: l.model, reason, prior_state: prior, exit: l.exit || null, started: l.started, ended: Date.now(),
-    restored, release, cache: { ...cacheCounts(l.cache), trimmed }, server_log: (l.child?.logText || '').split('\n').slice(-50), ...extra };
+    restored, release, cache: { ...cacheCounts(l.cache), trimmed }, server_log: redact(l, (l.child?.logText || '').split('\n').slice(-50)), ...extra };
   writeJson(p('state', 'history', `${l.id}.json`), record); fs.rmSync(p('state', 'lease.json'), { force: true });
   lease = null;
   if (!res.writableEnded) { try { send({ event: 'released', reason, restored, release, ...extra }); res.end(); } catch {} }
+}
+
+/// An image lease's server log lines that may carry a prompt (one the lease sent, or any line naming a prompt) as
+/// "[prompt]": the node keeps no prompt in its records.
+function redact(l, lines) {
+  if (!l.image) return lines;
+  return lines.map((line) => (/prompt/i.test(line) || [...l.secrets].some((s) => s && line.includes(s)) ? '[prompt]' : line));
+}
+
+// ------------------------------------------------------------------------------------------------ image API (during an image lease)
+
+const JOB_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/// One request to the lease's sd-server on 127.0.0.1 (bounded reply, 30 s).
+function sdServer(cfg, method, pathq, body) {
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: cfg.image_port, method, path: pathq,
+      headers: body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {} }, (rs) => {
+      const chunks = []; let n = 0;
+      rs.on('data', (c) => { n += c.length; if (n > 64 << 20) rs.destroy(new Error('sd-server reply too large')); else chunks.push(c); });
+      rs.on('error', reject); rs.on('end', () => resolve({ status: rs.statusCode, body: Buffer.concat(chunks) }));
+    });
+    r.on('error', reject); r.setTimeout(30000, () => r.destroy(new Error('sd-server did not answer in 30 s'))); r.end(body);
+  });
+}
+
+/// A client's request as an sd-server img_gen body: only these keys, each bounded; width/height/steps/cfg default
+/// to the image's `defaults`. No image metadata is embedded (it would carry the prompt).
+function imageRequest(image, v) {
+  const d = image.defaults || {};
+  const text = (x, min) => typeof x === 'string' && Buffer.byteLength(x) >= min && Buffer.byteLength(x) <= 4096 && !x.includes('\0');
+  const int = (x, lo, hi) => Number.isSafeInteger(x) && x >= lo && x <= hi;
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('a JSON object is required');
+  const extra = Object.keys(v).filter((k) => !['prompt', 'negative_prompt', 'seed', 'steps', 'cfg', 'width', 'height'].includes(k));
+  if (extra.length) throw new Error(`unknown keys: ${extra.join(', ')}`);
+  if (!text(v.prompt, 1)) throw new Error('prompt: 1..4096 bytes of text');
+  if (v.negative_prompt !== undefined && !text(v.negative_prompt, 0)) throw new Error('negative_prompt: at most 4096 bytes of text');
+  const seed = v.seed ?? 42; if (!int(seed, 0, Number.MAX_SAFE_INTEGER)) throw new Error('seed: 0..2^53-1');
+  const steps = v.steps ?? d.steps; if (steps !== undefined && !int(steps, 1, 150)) throw new Error('steps: 1..150');
+  const cfgScale = v.cfg ?? d.cfg; if (cfgScale !== undefined && !(typeof cfgScale === 'number' && cfgScale >= 1 && cfgScale <= 30)) throw new Error('cfg: 1..30');
+  const size = (k, max) => { const x = v[k] ?? d[k] ?? 512; if (!int(x, 64, max) || x % 16) throw new Error(`${k}: a multiple of 16 in 64..${max}`); return x; };
+  const width = size('width', image.max_width ?? d.width ?? 2048), height = size('height', image.max_height ?? d.height ?? 2048);
+  const sample = { ...(steps !== undefined ? { sample_steps: steps } : {}), ...(cfgScale !== undefined ? { guidance: { txt_cfg: cfgScale } } : {}) };
+  return { prompt: v.prompt, negative_prompt: v.negative_prompt || '', seed, width, height, batch_count: 1, output_format: 'png',
+    embed_image_metadata: false, ...(Object.keys(sample).length ? { sample_params: sample } : {}) };
+}
+
+/// /image/generate | /image/job | /image/png | /image/cancel for the image lease named by ?lease=.
+async function imageApi(cfg, url, q, req, res, ok) {
+  const l = lease;
+  if (!l || !l.image || l.id !== q.get('lease')) return refuse(res, 409, 'no-image-lease', { lease: l ? l.id : null });
+  if (l.state !== 'ready') return refuse(res, 409, 'not-ready', { state: l.state });
+  if (url.pathname === '/image/generate' && req.method === 'POST') {
+    const chunks = []; let size = 0;
+    for await (const c of req) { size += c.length; if (size > 65536) return refuse(res, 413, 'too-large', {}); chunks.push(c); }
+    let body; try { const v = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'); body = imageRequest(cfg.images[l.image], v); }
+    catch (e) { return refuse(res, 400, 'bad-request', { error: e.message }); }
+    l.secrets.add(body.prompt); if (body.negative_prompt) l.secrets.add(body.negative_prompt);
+    const r = await sdServer(cfg, 'POST', '/sdcpp/v1/img_gen', JSON.stringify(body));
+    let v = null; try { v = JSON.parse(r.body.toString('utf8')); } catch {}
+    if (![200, 202].includes(r.status) || !v || !JOB_RE.test(v.id || '')) return refuse(res, 502, 'sd-server', { status: r.status, error: v?.error ?? null });
+    return ok({ job: v.id, status: v.status });
+  }
+  const job = q.get('job') || '';
+  if (!JOB_RE.test(job)) return refuse(res, 400, 'bad-job', {});
+  if (url.pathname === '/image/cancel' && req.method === 'POST') {
+    const r = await sdServer(cfg, 'POST', `/sdcpp/v1/jobs/${job}/cancel`);
+    let v = null; try { v = JSON.parse(r.body.toString('utf8')); } catch {}
+    return r.status === 200 ? ok({ job, status: v?.status ?? null }) : refuse(res, r.status === 404 || r.status === 410 ? 404 : 409, 'cancel', { status: r.status });
+  }
+  if (url.pathname !== '/image/job' && url.pathname !== '/image/png') return refuse(res, 404, 'unknown', { path: url.pathname });
+  const r = await sdServer(cfg, 'GET', `/sdcpp/v1/jobs/${job}`);
+  if (r.status === 404 || r.status === 410) return refuse(res, 404, 'no-job', { job });
+  let v; try { v = JSON.parse(r.body.toString('utf8')); } catch { return refuse(res, 502, 'sd-server', { status: r.status }); }
+  const b64 = v.status === 'completed' ? v.result?.images?.[0]?.b64_json : null;
+  if (url.pathname === '/image/job') return ok({ job, status: v.status, has_image: typeof b64 === 'string', error: v.error ?? null,
+    queue_position: v.queue_position ?? null, started: v.started ?? null, completed: v.completed ?? null });
+  const png = typeof b64 === 'string' ? Buffer.from(b64, 'base64') : null;
+  if (!png || !png.subarray(0, 8).equals(PNG_SIG)) return refuse(res, 409, 'no-image', { status: v.status });
+  res.writeHead(200, { 'content-type': 'image/png', 'content-length': png.length }); return res.end(png);
 }
 
 function refuse(res, code, why, detail) { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify({ schema: SCHEMA, ok: false, refused: why, detail }) + '\n'); }
@@ -517,8 +612,9 @@ function serve() {
     const ok = (v) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ schema: SCHEMA, ok: true, ...v }) + '\n'); };
     try {
       if (url.pathname === '/caps') return ok({ node: os.hostname(), platform: process.platform, boot_id: bootId(), gpus: gpus(cfg), gpu_processes: gpuUsers(), builds: builds(),
-        lease: lease && { id: lease.id, state: lease.state, model: lease.model, cache: cacheCounts(lease.cache) }, cache: cacheSummary(cfg) });
-      if (url.pathname === '/status') return ok({ lease: lease && { id: lease.id, build: lease.build, model: lease.model, state: lease.state, started: lease.started, cache: cacheCounts(lease.cache) } });
+        images: Object.keys(cfg.images || {}),
+        lease: lease && { id: lease.id, state: lease.state, model: lease.model, image: lease.image, cache: cacheCounts(lease.cache) }, cache: cacheSummary(cfg) });
+      if (url.pathname === '/status') return ok({ lease: lease && { id: lease.id, build: lease.build, model: lease.model, image: lease.image, state: lease.state, started: lease.started, cache: cacheCounts(lease.cache) } });
       if (url.pathname === '/builds') return ok({ builds: builds() });
       if (url.pathname === '/cache') return ok({ ...cacheSummary(cfg), files: cacheFiles(cacheDir(cfg)) });
       if (url.pathname === '/cache-delete' && req.method === 'POST') {
@@ -549,11 +645,13 @@ function serve() {
         return res.end();
       }
       if (url.pathname === '/attach') return attach(cfg, q, res);
+      if (url.pathname.startsWith('/image/')) return await imageApi(cfg, url, q, req, res, ok);
       return refuse(res, 404, 'unknown', { path: url.pathname });
     } catch (e) { if (!res.headersSent) refuse(res, 500, 'error', { error: e.message }); else res.end(); }
   });
   api.on('tlsClientError', () => {}); // unauthenticated clients are dropped by TLS itself
-  api.listen(cfg.port, cfg.host || '0.0.0.0', () => console.error(`etgpu-rpc-node: control on ${cfg.host || '0.0.0.0'}:${cfg.port}, relay on :${cfg.relay_port} during a lease, rpc-server on 127.0.0.1:${cfg.rpc_port}`));
+  api.listen(cfg.port, cfg.host || '0.0.0.0', () => console.error(`etgpu-rpc-node: control on ${cfg.host || '0.0.0.0'}:${cfg.port}, relay on :${cfg.relay_port} during a lease, rpc-server on 127.0.0.1:${cfg.rpc_port}`
+    + (cfg.images ? `, sd-server on 127.0.0.1:${cfg.image_port} for ${Object.keys(cfg.images).join(', ')}` : '')));
   for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { if (lease) await endLease(lease, 'serve-stopped', () => {}, { writableEnded: true }); process.exit(0); });
 }
 
@@ -621,6 +719,73 @@ async function connect(argv) {
   });
   if (alive(relay)) relay.kill('SIGTERM');
   process.exit(code !== 200 ? 2 : exited ? 1 : 0);
+}
+
+/// One request with the client certificate; the whole reply as bytes.
+function fetchBytes(hostport, method, pathq, body) {
+  const o = clientTls(hostport);
+  return new Promise((resolve, reject) => {
+    const req = http.request({ createConnection: () => tls.connect(o), method, path: pathq,
+      headers: { host: o.host, ...(body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {}) } }, (res) => {
+      const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('error', reject);
+      res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'] || '', body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject); req.end(body);
+  });
+}
+
+/// Hold an image lease, generate --count images one after another and write each PNG, then release the lease.
+async function image(argv) {
+  const hostport = argv[0]; const model = opt(argv, '--model'); const promptFile = opt(argv, '--prompt-file'); const out = opt(argv, '--out');
+  if (!hostport || !model || !promptFile || !out) die('image HOST:PORT --model NAME --prompt-file FILE --out FILE.png [...]');
+  const prompt = fs.readFileSync(promptFile, 'utf8').replace(/\r?\n$/, '');
+  const negFile = opt(argv, '--negative-file'); const negative = negFile ? fs.readFileSync(negFile, 'utf8').replace(/\r?\n$/, '') : undefined;
+  const num = (name, f = Number) => (opt(argv, name) === undefined ? undefined : f(opt(argv, name)));
+  const seed = num('--seed') ?? 42; const count = num('--count') ?? 1;
+  if (!Number.isSafeInteger(count) || count < 1 || count > 100) die('--count: 1..100');
+  const base = { prompt, ...(negative !== undefined ? { negative_prompt: negative } : {}), steps: num('--steps'), cfg: num('--cfg'), width: num('--width'), height: num('--height') };
+  const leaseId = `${os.hostname().split('.')[0]}-img-${Date.now()}`;
+  const say = (v) => console.log(JSON.stringify({ schema: SCHEMA, ...v }));
+  const outName = (i) => (i === 0 ? out : out.replace(/(\.png)?$/i, (ext) => `-${i}${ext || '.png'}`));
+  const o = clientTls(hostport); let attachReq = null; let failed = false; let serverGone = false;
+  const generate = async () => {
+    for (let i = 0; i < count && !serverGone; i++) {
+      const body = JSON.stringify(Object.fromEntries(Object.entries({ ...base, seed: seed + i }).filter(([, x]) => x !== undefined)));
+      const g = await fetchBytes(hostport, 'POST', `/image/generate?lease=${encodeURIComponent(leaseId)}`, body);
+      const gv = JSON.parse(g.body.toString('utf8'));
+      if (g.status !== 200) { say({ event: 'refused', ...gv }); failed = true; return; }
+      say({ event: 'job', index: i, job: gv.job, seed: seed + i }); let last = null;
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 1000));
+        if (serverGone) { failed = true; return; }
+        const j = await fetchBytes(hostport, 'GET', `/image/job?${new URLSearchParams({ lease: leaseId, job: gv.job })}`);
+        const jv = JSON.parse(j.body.toString('utf8'));
+        if (j.status !== 200) { say({ event: 'job-error', ...jv }); failed = true; return; }
+        if (jv.status !== last) { say({ event: 'progress', index: i, job: gv.job, status: jv.status }); last = jv.status; }
+        if (jv.status === 'completed') break;
+        if (['failed', 'cancelled'].includes(jv.status)) { say({ event: 'job-failed', index: i, job: gv.job, status: jv.status, error: jv.error }); failed = true; return; }
+      }
+      const png = await fetchBytes(hostport, 'GET', `/image/png?${new URLSearchParams({ lease: leaseId, job: gv.job })}`);
+      if (png.status !== 200 || !png.body.subarray(0, 8).equals(PNG_SIG)) { say({ event: 'png-error', status: png.status }); failed = true; return; }
+      fs.writeFileSync(outName(i), png.body, { flag: 'wx' }); say({ event: 'image', index: i, path: path.resolve(outName(i)), bytes: png.body.length });
+    }
+  };
+  const code = await new Promise((resolve, reject) => {
+    attachReq = http.request({ createConnection: () => tls.connect(o), method: 'GET', path: `/attach?${new URLSearchParams({ image: model, lease: leaseId })}`,
+      headers: { host: o.host } }, (res) => {
+      let buf = ''; res.setEncoding('utf8');
+      res.on('data', (d) => { buf += d; let k; while ((k = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, k); buf = buf.slice(k + 1); console.log(line);
+        let v; try { v = JSON.parse(line); } catch { continue; }
+        if (v.event === 'server-exited') serverGone = true;
+        if (v.event === 'ready') generate().catch((e) => { say({ event: 'error', error: e.message }); failed = true; }).finally(() => attachReq.destroy());
+      } });
+      res.on('end', () => { if (buf) console.log(buf); resolve(res.statusCode); });
+      res.on('error', () => resolve(res.statusCode));
+    });
+    attachReq.on('error', (e) => (attachReq.destroyed ? resolve(200) : reject(e))); attachReq.end();
+    for (const s of ['SIGINT', 'SIGTERM']) process.once(s, () => { failed = true; attachReq.destroy(); });
+  });
+  process.exit(code !== 200 ? 2 : failed || serverGone ? 1 : 0);
 }
 
 // ------------------------------------------------------------------------------------------------ Mac node: launchd agent and Finder app
@@ -774,10 +939,11 @@ end quit
 function opt(argv, name) { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; }
 
 const [cmd, ...argv] = process.argv.slice(2);
-const commands = { init: () => init(argv), serve, call: () => call(argv), connect: () => connect(argv),
+const commands = { init: () => init(argv), serve, call: () => call(argv), connect: () => connect(argv), image: () => image(argv),
   start: () => service('start'), stop: () => service('stop'), status: () => service('status'), 'mac-app': () => macApp(argv) };
 if (!commands[cmd]) {
-  console.error('usage: etgpu-rpc-node init [--name HOST] [--ip ADDR]... | serve | start | stop | status | mac-app [DIR] | call HOST:PORT VERB [ARGS] | connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local PORT]');
+  console.error('usage: etgpu-rpc-node init [--name HOST] [--ip ADDR]... | serve | start | stop | status | mac-app [DIR] | call HOST:PORT VERB [ARGS] | connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local PORT]'
+    + ' | image HOST:PORT --model NAME --prompt-file FILE --out FILE.png [--negative-file FILE] [--seed N] [--steps N] [--cfg X] [--width N] [--height N] [--count N]');
   process.exit(2);
 }
 Promise.resolve(commands[cmd]()).catch((e) => die(e.message));

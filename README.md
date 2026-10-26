@@ -144,6 +144,62 @@ Misses come from rpc-server's own `saved to` log line. Hits need one more log li
 file has been read, which upstream does not have yet: `GGML_LOG_INFO("[%s] loaded from cache '%s'\n", __func__,
 cache_file.string().c_str());`. A server without it reports `hits: null` (not counted), never 0.
 
+## Image generation (stable-diffusion.cpp)
+
+The same lease can run [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s `sd-server` instead
+of `rpc-server`, so a client can generate images on the node's GPU. The node owner lists the image models; a client
+only names one and sends a prompt. `sd-server` listens on `127.0.0.1` only and is reached through the control API
+(mutual TLS); there is no relay. While the image lease lasts the listed services are stopped, and they start again
+after it ends, with the same checked release and `postmortem` record as an rpc lease.
+
+Add to the node's `config.json`:
+
+```json
+{
+  "image_port": 50055,
+  "images": {
+    "z-image-turbo-q8": {
+      "server_path": "/home/me/sd.cpp/build/bin/sd-server",
+      "server_sha256": "<sha256 of sd-server>",
+      "args": ["--diffusion-model", "/models/z_image_turbo_q8_0.gguf", "--llm", "/models/qwen_3_4b.safetensors",
+               "--vae", "/models/ae.safetensors", "--diffusion-fa"],
+      "defaults": { "width": 1024, "height": 1024, "steps": 8, "cfg": 1.0 }
+    }
+  }
+}
+```
+
+| key | meaning |
+|---|---|
+| `image_port` | local port for `sd-server` (always bound to 127.0.0.1) |
+| `images.NAME.server_path`, `server_sha256` | the `sd-server` binary, checked before each start |
+| `images.NAME.args` | `sd-server` arguments for the model files (argv array, written by the node owner only) |
+| `images.NAME.defaults` | `width`, `height`, `steps`, `cfg` used when a request leaves them out; also the upper bound of `width`/`height` unless `max_width`/`max_height` are given |
+| `images.NAME.load_timeout_s` | how long to wait for the model to load (default 600) |
+
+```sh
+etgpu-rpc-node image gpu-box.local:50443 --model z-image-turbo-q8 --prompt-file prompt.txt --out apple.png \
+  [--negative-file FILE] [--seed N] [--steps N] [--cfg X] [--width N] [--height N] [--count N]
+```
+
+`image` holds an image lease for as long as it runs: it waits for the model to load, generates `--count` images
+(default 1; the second and later use seed+1, seed+2, …), writes each PNG (`apple.png`, `apple-1.png`, …), then
+releases the lease. It prints one JSON line per event (`preempted`, `ready`, `job`, `progress`, `image`, `released`) and
+exits 0 when every image was written, 1 when a job failed or `sd-server` exited, 2 when the lease was refused.
+
+The API behind it, for other clients (all with the client certificate):
+
+| request | does |
+|---|---|
+| `GET /attach?image=NAME&lease=ID` | the image lease (NDJSON events), held while the request stays open |
+| `POST /image/generate?lease=ID` | JSON `{prompt, negative_prompt, seed, steps, cfg, width, height}` (prompt 1..4096 bytes; the rest optional); returns `{job}` |
+| `GET /image/job?lease=ID&job=JOB` | `{status, has_image, error}` (`queued`, `generating`, `completed`, `failed`, `cancelled`) |
+| `GET /image/png?lease=ID&job=JOB` | the finished PNG (`image/png`) |
+| `POST /image/cancel?lease=ID&job=JOB` | asks `sd-server` to cancel the job |
+
+Prompts are not stored by the node: they are only in the requests to `sd-server`, and any server log line that
+contains one is replaced by `[prompt]` before the lease's record is written.
+
 ## Security notes
 
 - The relay is open only during a lease and accepts any client certificate from your CA (socat `verify=1`);
@@ -156,7 +212,7 @@ cache_file.string().c_str());`. A server without it reports `hits: null` (not co
 ## Test
 
 ```sh
-npm test     # end-to-end with a fake rpc-server: certificates, lease, relay, refusals, restore, cache verify/limit/delete
+npm test     # end-to-end with a fake rpc-server and a fake sd-server: certificates, leases, relay, images, refusals, restore, cache
 ```
 
 ## License
