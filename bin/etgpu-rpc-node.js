@@ -40,6 +40,22 @@ const SCHEMA = 1;
 const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return dflt; } };
 const writeJson = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.tmp', JSON.stringify(v, null, 2)); fs.renameSync(f + '.tmp', f); };
 const sha256File = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+
+/// The server binary and the shared libraries beside it (llama.cpp loads its ggml backends, e.g. ggml-vulkan.dll, from
+/// there), each with its sha256: what `pin-server` prints and `server_sha256` / `server_files` pin.
+function serverFiles(server) {
+  const dir = path.dirname(server);
+  const libs = fs.readdirSync(dir).filter((n) => /\.(dll|dylib)$|\.so(\.\d+)*$/i.test(n) && fs.statSync(path.join(dir, n)).isFile()).sort();
+  return { server_path: server, server_sha256: sha256File(server), server_files: Object.fromEntries(libs.map((n) => [n, sha256File(path.join(dir, n))])) };
+}
+
+/// null when the server and every library beside it match their pins; else the names that differ, are missing or are not pinned.
+function serverMismatch(server, sha, files = {}) {
+  let now; try { now = serverFiles(server); } catch { return [path.basename(server)]; }
+  const bad = now.server_sha256 === sha ? [] : [path.basename(server)];
+  for (const n of new Set([...Object.keys(now.server_files), ...Object.keys(files)])) if (now.server_files[n] !== files[n]) bad.push(n);
+  return bad.length ? bad : null;
+}
 const run = (argv, opts = {}) => spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', ...opts });
 const die = (msg) => { console.error(`etgpu-rpc-node: ${msg}`); process.exit(2); };
 const ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -462,10 +478,11 @@ async function attach(cfg, query, res) {
     return refuse(res, 409, 'image-config', { image: imageName, need: 'image_port, and server_path, server_sha256 and args (strings) for the image' });
   let server, cwd, runEnv = {};
   if (image) { server = image.server_path; cwd = path.dirname(server);
-    let got = null; try { got = sha256File(server); } catch {}
-    if (got !== image.server_sha256) return refuse(res, 409, 'identity-mismatch', { server, want: image.server_sha256, got });
+    const bad = serverMismatch(server, image.server_sha256, image.server_files);
+    if (bad) return refuse(res, 409, 'identity-mismatch', { server, files: bad });
   } else if (cfg.server_path) { server = cfg.server_path; cwd = path.dirname(server);
-    if (cfg.server_sha256 && sha256File(server) !== cfg.server_sha256) return refuse(res, 409, 'identity-mismatch', { server });
+    const bad = cfg.server_sha256 && serverMismatch(server, cfg.server_sha256, cfg.server_files);
+    if (bad) return refuse(res, 409, 'identity-mismatch', { server, files: bad });
   } else { const b = verifiedBuild(build); if (!b.ident) return refuse(res, 409, 'build', b); server = path.join(b.dir, b.ident.server); cwd = b.dir;
     runEnv = (cfg.toolchains || {})[b.ident.toolchain]?.run_env || {}; }
   // a preempted service that is working (its `busy` argv exits 0, e.g. ComfyUI with a queued prompt) is not stopped: the lease waits
@@ -1041,9 +1058,10 @@ function opt(argv, name) { const i = argv.indexOf(name); return i >= 0 ? argv[i 
 
 const [cmd, ...argv] = process.argv.slice(2);
 const commands = { init: () => init(argv), serve, call: () => call(argv), connect: () => connect(argv), image: () => image(argv),
-  start: () => service('start'), stop: () => service('stop'), status: () => service('status'), 'mac-app': () => macApp(argv) };
+  start: () => service('start'), stop: () => service('stop'), status: () => service('status'), 'mac-app': () => macApp(argv),
+  'pin-server': () => console.log(JSON.stringify(serverFiles(path.resolve(argv[0] || die('pin-server PATH'))), null, 2)) };
 if (!commands[cmd]) {
-  console.error('usage: etgpu-rpc-node init [--name HOST] [--ip ADDR]... | serve | start | stop | status | mac-app [DIR] | call HOST:PORT VERB [ARGS] | connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local PORT]'
+  console.error('usage: etgpu-rpc-node init [--name HOST] [--ip ADDR]... | serve | start | stop | status | mac-app [DIR] | pin-server PATH | call HOST:PORT VERB [ARGS] | connect HOST:PORT --build ID [--lease ID] [--model NAME] [--local PORT]'
     + ' | image HOST:PORT --model NAME --prompt-file FILE --out FILE.png [--negative-file FILE] [--seed N] [--steps N] [--cfg X] [--width N] [--height N] [--count N]');
   process.exit(2);
 }

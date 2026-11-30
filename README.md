@@ -74,7 +74,7 @@ Write `~/.config/etgpu-rpc-node/config.json`:
 | `cache_max_bytes` | size limit of the tensor cache (optional); applied when `serve` starts and after each lease, least recently used files first |
 | `vram_reserve` | VRAM a GPU keeps for others, e.g. a desktop on that card: `{"default": "auto", "<pci_slot>": "3GiB"}` with bytes, `"NGiB"`, `"NMiB"`, `"N%"` or `"auto"` (2 GiB when a display is connected to the card, else 0) |
 | `lease_gpu` | PCI slot of the GPU the rpc-server uses, when the node has more than one (otherwise its only GPU) |
-| `server_path`, `server_sha256` | use an existing `rpc-server` binary instead of builds |
+| `server_path`, `server_sha256`, `server_files` | use an existing `rpc-server` binary instead of builds; with `server_sha256` set, every shared library beside it (`.dll`, `.so`, `.dylib`: llama.cpp loads its ggml backends from there) must match `server_files` (`{name: sha256}`), and an unpinned library refuses the lease. `etgpu-rpc-node pin-server PATH` prints all three |
 | `toolchains` | named build settings a client can ask for: `{"NAME": {"cmake_args": [...], "env": {...}, "run_env": {...}}}`, e.g. a pinned HIP compiler and its device libraries; `run_env` is set for the server of a build made with it (e.g. `ROCBLAS_TENSILE_LIBPATH` for a static rocBLAS) |
 
 Run the node (for example as a systemd user service):
@@ -111,7 +111,8 @@ To keep the launcher in the menu bar after login, add `etGPU Node.app` to System
 ### Windows node
 
 The node runs on Windows with Node.js and a prebuilt `rpc-server.exe` (a llama.cpp release with the CUDA or Vulkan
-backend) as `server_path` and `server_sha256`; `prepare` builds are not supported there. The relay is the one in
+backend) as `server_path`, `server_sha256` and `server_files` (`pin-server PATH` prints them; the backend itself is a DLL
+such as `ggml-vulkan.dll`) and `device` (e.g. `Vulkan1`); `prepare` builds are not supported there. The relay is the one in
 Node.js (`relay` defaults to `"node"`), so socat is not needed. `init` needs `openssl` (Git for Windows has one), or run
 `init` on another machine and copy the node's `tls/` directory. `caps` reports NVIDIA GPUs through `nvidia-smi` and AMD
 GPUs (e.g. a Radeon AI PRO R9700) through PowerShell: the present `PCI\VEN_1002` display devices, VRAM total from the display
@@ -194,7 +195,7 @@ Add to the node's `config.json`:
 | key | meaning |
 |---|---|
 | `image_port` | local port for `sd-server` (always bound to 127.0.0.1) |
-| `images.NAME.server_path`, `server_sha256` | the `sd-server` binary, checked before each start |
+| `images.NAME.server_path`, `server_sha256`, `server_files` | the `sd-server` binary and the libraries beside it, checked before each start |
 | `images.NAME.args` | `sd-server` arguments for the model files (argv array, written by the node owner only) |
 | `images.NAME.defaults` | `width`, `height`, `steps`, `cfg` used when a request leaves them out; also the upper bound of `width`/`height` unless `max_width`/`max_height` are given |
 | `images.NAME.load_timeout_s` | how long to wait for the model to load (default 600) |
