@@ -1,5 +1,5 @@
 // End-to-end check without a GPU: a fake rpc-server (echo, exits on "die") behind a real `serve` and real
-// socat relays, a real `connect`, certificates from `init`, and a preempted "service" that is a flag file.
+// socat relays (ETGPU_TEST_RELAY=node: the node's relay in Node.js, as on Windows), a real `connect`, certificates from `init`, and a preempted "service" that is a flag file.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -46,6 +46,7 @@ require('net').createServer((s) => s.on('data', (d) => { const t = String(d); le
   fs.mkdirSync(path.join(clientHome, 'client'), { recursive: true });
   for (const n of ['ca.pem', 'client.pem', 'client.key']) fs.copyFileSync(path.join(nodeHome, 'tls/client-bundle', n), path.join(clientHome, 'client', n));
   fs.writeFileSync(path.join(nodeHome, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: PORT, rpc_port: RPC, relay_port: RELAY, server_path: fake, llama_cache: cache, cache_max_bytes: 100,
+    ...(process.env.ETGPU_TEST_RELAY ? { relay: process.env.ETGPU_TEST_RELAY } : {}),
     preempt: [{ name: 'svc', active: ['test', '-f', flag], stop: ['rm', '-f', flag], start: ['touch', flag] }] }));
   fs.writeFileSync(flag, '');
   fs.mkdirSync(path.join(cache, 'rpc'), { recursive: true });
@@ -160,4 +161,15 @@ test('cache-delete: by model (files another model uses are kept), unknown model,
   assert.deepStrictEqual(JSON.parse(call('cache-delete', '--unattributed').stdout).removed, { files: 1, bytes: 5 });
   assert.deepStrictEqual(JSON.parse(call('cache-delete', 'm2').stdout).removed, { files: 2, bytes: 82 });
   const after = JSON.parse(call('cache').stdout); assert.deepStrictEqual([after.files.length, after.models], [0, []]);
+});
+
+// last: it stops the shared serve
+test('serve stopped during a lease: connect reports connection-lost and exits 1, the service is restored', async () => {
+  const c = start(clientHome, ['connect', `localhost:${PORT}`, '--lease', 'l-stop', '--local', String(LOCAL)]); const out = lines(c);
+  await until(() => out.some((l) => l.includes('local-endpoint')));
+  assert.ok(!fs.existsSync(flag));
+  serve.kill('SIGTERM');
+  assert.strictEqual(await exited(c), 1);
+  assert.ok(out.some((l) => l.includes('"event":"connection-lost"')));
+  assert.ok(fs.existsSync(flag));
 });

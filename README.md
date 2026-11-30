@@ -63,6 +63,7 @@ Write `~/.config/etgpu-rpc-node/config.json`:
 | `port` | control API (HTTPS with client certificates) |
 | `relay_port` | socat TLS relay to `rpc-server`, open only during a lease |
 | `host` | address to listen on (default `0.0.0.0`) |
+| `relay` | `"socat"` (default) or `"node"`: the relay in Node.js itself, no socat needed (the default on Windows) |
 | `rpc_port` | local port for `rpc-server` (always bound to 127.0.0.1) |
 | `device` | `rpc-server -d` value (optional) |
 | `amdgpu_targets` | HIP builds only, e.g. `gfx1100;gfx1201` |
@@ -107,6 +108,20 @@ etgpu-rpc-node mac-app    # ~/Applications/etGPU Node.app: a menu bar launcher w
 
 To keep the launcher in the menu bar after login, add `etGPU Node.app` to System Settings > General > Login Items.
 
+### Windows node
+
+The node runs on Windows with Node.js and a prebuilt `rpc-server.exe` (a llama.cpp release with the CUDA or Vulkan
+backend) as `server_path` and `server_sha256`; `prepare` builds are not supported there. The relay is the one in
+Node.js (`relay` defaults to `"node"`), so socat is not needed. `init` needs `openssl` (Git for Windows has one), or run
+`init` on another machine and copy the node's `tls/` directory. `caps` reports NVIDIA GPUs through `nvidia-smi`.
+Preempt commands are argv arrays as elsewhere, e.g. `["sc.exe", "stop", "MyService"]`.
+
+```powershell
+etgpu-rpc-node start      # serve as a hidden background process (serve.pid, serve.log in the node's home)
+etgpu-rpc-node status
+etgpu-rpc-node stop       # asks serve over a named pipe to end its lease (checked release) and exit
+```
+
 ## Client
 
 ```sh
@@ -121,8 +136,9 @@ llama-cli -m model.gguf --rpc 127.0.0.1:50052 -ngl 99               # in another
 `patch --fuzz=0 -p1`; NAME selects one of the node's `toolchains`. The build id names all of it
 (`<ref>-<backend>[-p<patch sha>][-<toolchain>]`), and every binary's sha256 is checked before each start.
 
-`connect` prints one JSON line per event (`preempted`, `ready`, `local-endpoint`, `server-exited`, `released`) and
-exits 0 when you end the lease, 1 if `rpc-server` exited, 2 if the lease was refused (`busy`, a missing or
+`connect` prints one JSON line per event (`preempted`, `ready`, `local-endpoint`, `server-exited`, `released`,
+`connection-lost`) and exits 0 when you end the lease, 1 if `rpc-server` exited or the connection to the node was lost
+(its `serve` stopped, or the network dropped), 2 if the lease was refused (`busy`, a missing or
 changed build, GPU still in use). The client must use the same llama.cpp version as the build (the RPC protocol
 version is checked at connect).
 

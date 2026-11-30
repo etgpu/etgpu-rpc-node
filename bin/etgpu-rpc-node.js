@@ -71,6 +71,27 @@ function startSocat(args, label, own = () => {}) {
 }
 const alive = (c) => c && c.exitCode === null && !c.signalCode;
 
+/// The node's relay in Node.js itself (no socat; the default on Windows): mutual TLS on relay_port -> 127.0.0.1:rpc_port,
+/// nodelay both ways. Resolves like startSocat, with a child-like handle for stopChild and `exit` listeners.
+function startTlsRelay(cfg, own = () => {}) {
+  const t = (n) => fs.readFileSync(p('tls', n));
+  const child = new (require('events'))(); child.exitCode = null; child.signalCode = null; child.logText = ''; const sockets = new Set();
+  const server = tls.createServer({ key: t('server.key'), cert: t('server.pem'), ca: t('ca.pem'), requestCert: true, rejectUnauthorized: true }, (c) => {
+    const up = net.connect(cfg.rpc_port, '127.0.0.1'); c.setNoDelay(true); up.setNoDelay(true);
+    for (const s of [c, up]) { sockets.add(s); s.on('close', () => sockets.delete(s)); s.on('error', () => {}); }
+    c.pipe(up); up.pipe(c); c.on('close', () => up.destroy()); up.on('close', () => c.destroy());
+  });
+  server.on('tlsClientError', () => {});
+  const exit = (code, signal) => { if (alive(child)) { child.exitCode = code; child.signalCode = signal; child.emit('exit', code, signal); } };
+  child.kill = (signal) => { server.close(() => exit(null, signal)); for (const s of sockets) s.destroy(); };
+  own(child);
+  return new Promise((resolve) => {
+    server.on('error', (e) => { child.logText += `relay: ${e.message}`; exit(1, null); resolve({ child, ok: false }); });
+    server.listen(cfg.relay_port, cfg.host || '0.0.0.0', () => resolve({ child, ok: true }));
+  });
+}
+const nodeRelay = (cfg) => (cfg.relay ?? (process.platform === 'win32' ? 'node' : 'socat')) === 'node';
+
 // ------------------------------------------------------------------------------------------------ certificates
 
 function openssl(args) {
@@ -462,7 +483,7 @@ async function attach(cfg, query, res) {
   if (!up) return endLease(l, 'server-did-not-listen', send, res, { log: redact(l, child.logText.split('\n').slice(-20)) });
   if (image) { l.state = 'ready'; return send({ event: 'ready', lease: id, image: imageName }); }
   const t = (n) => p('tls', n);
-  const relay = await startSocat([`OPENSSL-LISTEN:${cfg.relay_port},bind=${cfg.host || '0.0.0.0'},reuseaddr,fork,nodelay,cert=${t('server.pem')},key=${t('server.key')},cafile=${t('ca.pem')},verify=1`,
+  const relay = nodeRelay(cfg) ? await startTlsRelay(cfg, (c) => { l.relay = c; }) : await startSocat([`OPENSSL-LISTEN:${cfg.relay_port},bind=${cfg.host || '0.0.0.0'},reuseaddr,fork,nodelay,cert=${t('server.pem')},key=${t('server.key')},cafile=${t('ca.pem')},verify=1`,
     `TCP:127.0.0.1:${cfg.rpc_port},nodelay`], 'relay', (c) => { l.relay = c; });
   if (l.state !== 'starting') { if (alive(relay.child)) relay.child.kill('SIGTERM'); return; }
   if (!relay.ok) return endLease(l, 'relay-did-not-listen', send, res, { log: relay.child.logText.split('\n').slice(-20) });
@@ -602,7 +623,7 @@ function serve() {
   const cfg = readJson(p('config.json'));
   if (!cfg) die(`no ${p('config.json')} (see README)`);
   if (!cfg.port || !cfg.rpc_port || !cfg.relay_port) die('config needs port, relay_port and rpc_port');
-  if (run(['socat', '-V']).status !== 0) die('socat is required');
+  if (!nodeRelay(cfg) && run(['socat', '-V']).status !== 0) die('socat is required (or "relay": "node" in the config)');
   for (const spec of Object.values(cfg.vram_reserve || {})) reserveBytes({ vram_reserve: { default: spec } }, { vram_total: 0 }); // a bad reserve fails at start
   recoverStaleLease(cfg);
   cacheTrim(cfg);
@@ -652,8 +673,13 @@ function serve() {
   api.on('tlsClientError', () => {}); // unauthenticated clients are dropped by TLS itself
   api.listen(cfg.port, cfg.host || '0.0.0.0', () => console.error(`etgpu-rpc-node: control on ${cfg.host || '0.0.0.0'}:${cfg.port}, relay on :${cfg.relay_port} during a lease, rpc-server on 127.0.0.1:${cfg.rpc_port}`
     + (cfg.images ? `, sd-server on 127.0.0.1:${cfg.image_port} for ${Object.keys(cfg.images).join(', ')}` : '')));
-  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { if (lease) await endLease(lease, 'serve-stopped', () => {}, { writableEnded: true }); process.exit(0); });
+  const shutdown = async () => { if (lease) await endLease(lease, 'serve-stopped', () => {}, { writableEnded: true }); process.exit(0); };
+  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, shutdown);
+  // Windows has no SIGTERM for another process: `stop` connects to this pipe instead (same checked release)
+  if (process.platform === 'win32') { net.createServer((c) => { c.on('error', () => {}); c.end(); shutdown(); }).listen(stopPipe()); writeJson(p('serve.pid'), process.pid); }
 }
+
+const stopPipe = () => `\\\\.\\pipe\\etgpu-rpc-node-${crypto.createHash('sha256').update(HOME).digest('hex').slice(0, 16)}`;
 
 // ------------------------------------------------------------------------------------------------ client side
 
@@ -671,6 +697,8 @@ function request(hostport, method, pathq, onLine, body) {
       let buf = ''; res.setEncoding('utf8');
       res.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, i)); buf = buf.slice(i + 1); } });
       res.on('end', () => { if (buf) onLine(buf); resolve(res.statusCode); });
+      // closed without its end (the node's serve stopped or the network dropped): the lease is gone, reported as an event
+      res.on('close', () => { if (!res.complete) { onLine(JSON.stringify({ schema: SCHEMA, event: 'connection-lost' })); resolve(res.statusCode); } });
     });
     req.on('error', reject); req.end(body);
     if (method === 'GET' && pathq.startsWith('/attach')) for (const s of ['SIGINT', 'SIGTERM']) process.once(s, () => { req.destroy(); resolve(200); });
@@ -706,7 +734,7 @@ async function connect(argv) {
   const c = (n) => p('client', n);
   const code = await request(hostport, 'GET', `/attach?${new URLSearchParams({ lease: leaseId, build, ...(model ? { model } : {}) })}`, async (l) => {
     console.log(l); let v; try { v = JSON.parse(l); } catch { return; }
-    if (v.event === 'server-exited' || v.event === 'relay-exited') exited = true;
+    if (['server-exited', 'relay-exited', 'connection-lost'].includes(v.event)) exited = true;
     if (v.event === 'ready' && !relay) {
       relay = {};
       const r = await startSocat([`TCP-LISTEN:${local},bind=127.0.0.1,reuseaddr,fork,nodelay`,
@@ -796,6 +824,7 @@ const xml = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 /// start | stop | status of `serve` as a launchd agent. Its plist lives in the node's home, not in LaunchAgents: it runs
 /// only when started and does not come back at login. stop ends a lease the same way as SIGTERM (checked release).
 function service(verb) {
+  if (process.platform === 'win32') return winService(verb);
   if (process.platform !== 'darwin') die('start/stop/status manage a launchd agent on macOS; on Linux use a systemd user service (README)');
   const domain = `gui/${process.getuid()}`; const plist = p('launchd.plist');
   const state = () => { const r = run(['launchctl', 'print', `${domain}/${LABEL}`]); const pid = /\bpid = (\d+)/.exec(r.stdout || '');
@@ -827,6 +856,37 @@ function service(verb) {
   if (verb === 'start' && !s.loaded) die(`not running (see ${p('serve.log')})`);
   console.log(s.loaded ? `running${s.pid ? ` (pid ${s.pid})` : ''}; lease: ${s.lease ? s.lease.id : 'none'}`
     : `stopped${ended ? `; ended lease ${ended.id}` : ''}`);
+}
+
+/// start | stop | status on Windows: `serve` as a hidden detached process (serve.pid, serve.log in the node's home);
+/// stop asks it over its pipe to end the lease (checked release) and exit. Like the Mac agent, it is not started at logon.
+async function winService(verb) {
+  // ponytail: a pid reused after a crash reads as running; status also shows the lease file
+  const pid = () => { const n = +(readJson(p('serve.pid'), 0)); try { return n && process.kill(n, 0) ? n : null; } catch { return null; } };
+  const wait = async (cond, ms = 40000) => { for (const t0 = Date.now(); !cond() && Date.now() - t0 < ms;) await new Promise((r) => setTimeout(r, 500)); };
+  let ended = null;
+  if (verb === 'start' && !pid()) {
+    if (!readJson(p('config.json'))) die(`no ${p('config.json')} (see README)`);
+    // Created through WMI, not spawned: sshd ends every process of its session's job when the session closes, and a
+    // detached child stays in that job. serve writes serve.pid itself once its stop pipe listens.
+    try { fs.rmSync(p('serve.pid')); } catch {}
+    const q = (a) => `"${a}"`;
+    const line = `cmd.exe /d /s /c "set ${q(`ETGPU_RPC_NODE_HOME=${HOME}`)}&& ${q(process.execPath)} ${q(__filename)} serve >> ${q(p('serve.log'))} 2>&1"`;
+    const r = run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', '$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}; '
+      + '$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$env:ETGPU_SERVE_LINE; ProcessStartupInformation=$si}; exit $r.ReturnValue'],
+    { env: { ...process.env, ETGPU_SERVE_LINE: line } });
+    if (r.status !== 0) die(`Win32_Process.Create failed (${r.status}): ${(r.stderr || '').trim()}`);
+    await wait(() => pid(), 15000);
+    if (!pid()) die(`not running (see ${p('serve.log')})`);
+  }
+  if (verb === 'stop' && pid()) {
+    ended = readJson(p('state', 'lease.json'), null);
+    await new Promise((r) => { const c = net.connect(stopPipe()); c.on('error', r); c.on('close', r); });
+    await wait(() => !pid());
+    if (pid()) die('serve did not exit in 40 s');
+  }
+  const lease = readJson(p('state', 'lease.json'), null);
+  console.log(pid() ? `running (pid ${pid()}); lease: ${lease ? lease.id : 'none'}` : `stopped${ended ? `; ended lease ${ended.id}` : ''}`);
 }
 
 /// A menu bar launcher (a stay-open AppleScriptObjC applet made by osacompile, no Dock icon): the node's state,
