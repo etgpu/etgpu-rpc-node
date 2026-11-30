@@ -113,7 +113,13 @@ To keep the launcher in the menu bar after login, add `etGPU Node.app` to System
 The node runs on Windows with Node.js and a prebuilt `rpc-server.exe` (a llama.cpp release with the CUDA or Vulkan
 backend) as `server_path` and `server_sha256`; `prepare` builds are not supported there. The relay is the one in
 Node.js (`relay` defaults to `"node"`), so socat is not needed. `init` needs `openssl` (Git for Windows has one), or run
-`init` on another machine and copy the node's `tls/` directory. `caps` reports NVIDIA GPUs through `nvidia-smi`.
+`init` on another machine and copy the node's `tls/` directory. `caps` reports NVIDIA GPUs through `nvidia-smi` and AMD
+GPUs (e.g. a Radeon AI PRO R9700) through PowerShell: the present `PCI\VEN_1002` display devices, VRAM total from the display
+driver's registry key (`HardwareInformation.qwMemorySize`), VRAM in use from the `GPU Adapter Memory` counter of the
+device's adapter LUID. Windows gives no PCI domain (`pci_slot` assumes `0000`) and `display` is not detected (`null`, so
+the `auto` reserve is 0; the desktop's VRAM is already in `vram_used`). PowerShell takes a few seconds per `caps`. On a node with
+more than one GPU set `lease_gpu`: NVIDIA processes on another GPU (Windows lists the desktop's `dwm.exe` as a compute
+app) then do not refuse a lease with `gpu-in-use`.
 Preempt commands are argv arrays as elsewhere, e.g. `["sc.exe", "stop", "MyService"]`.
 
 ```powershell

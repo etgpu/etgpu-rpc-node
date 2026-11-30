@@ -140,9 +140,10 @@ function gpuUsers() {
       }
     }
   }
-  const nv = run(['nvidia-smi', '--query-compute-apps=pid,process_name', '--format=csv,noheader']);
+  const nv = run(['nvidia-smi', '--query-compute-apps=pid,process_name,gpu_bus_id', '--format=csv,noheader']);
   if (nv.status === 0) for (const l of nv.stdout.split('\n').filter(Boolean)) {
-    const [pid, name] = l.split(',').map((s) => s.trim()); users.push({ pid: +pid, comm: name, api: 'cuda' });
+    const [pid, name, bus] = l.split(',').map((s) => s.trim());
+    users.push({ pid: +pid, comm: name, api: 'cuda', pci_slot: (bus || '').toLowerCase().replace(/^0000(?=[0-9a-f]{4}:)/, '') || null });
   }
   return users;
 }
@@ -190,6 +191,31 @@ function reserveBytes(cfg, g) {
   return Math.floor(m[2] === '%' ? (g.vram_total || 0) * m[1] / 100 : m[1] * (m[2] === 'GiB' ? 2 ** 30 : 2 ** 20));
 }
 
+/// Windows AMD GPUs: present PCI\VEN_1002 display devices; VRAM total from the display driver's registry key
+/// (HardwareInformation.qwMemorySize), VRAM in use from the GPU Adapter Memory counter of the device's adapter LUID
+/// (DEVPKEY_Device_AdapterLuid = {60B193CB-…} 2 low / 3 high).
+const WIN_AMD_PS = `$ErrorActionPreference='SilentlyContinue'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8
+$mem=@{}; Get-CimInstance Win32_PerfRawData_GPUPerformanceCounters_GPUAdapterMemory | % { $mem[$_.Name]=[int64]$_.DedicatedUsage }
+$k='{60B193CB-5276-4D0F-96FC-F173ABAD3EC6}'
+ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display' AND Status='OK'" | ? { $_.DeviceID -like 'PCI\\VEN_1002*' } | % {
+  $p=@{}; (Invoke-CimMethod -InputObject $_ -MethodName GetDeviceProperties -Arguments @{devicePropertyKeys=[string[]]@("$k 2","$k 3",
+    'DEVPKEY_Device_Driver','DEVPKEY_Device_BusNumber','DEVPKEY_Device_Address')}).deviceProperties | % { $p[$_.KeyName]=$_.Data }
+  $luid='luid_0x{0:x8}_0x{1:x8}_phys_0' -f [int32]$p["$k 3"],[uint32]$p["$k 2"]
+  [pscustomobject]@{ name=$_.Name; id=$_.DeviceID; bus=$p['DEVPKEY_Device_BusNumber']; address=$p['DEVPKEY_Device_Address']; luid=$luid; used=$mem[$luid]
+    total=(Get-ItemProperty ('HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\' + $p['DEVPKEY_Device_Driver'])).'HardwareInformation.qwMemorySize' } })`;
+
+function winAmdGpus(json) {
+  let list = []; try { list = JSON.parse(json || '[]'); } catch {}
+  return list.map((d) => {
+    const dev = /DEV_([0-9A-F]{4})/i.exec(d.id || '');
+    const h = (n) => (+n).toString(16).padStart(2, '0');
+    // ponytail: Windows gives no PCI domain; 0000 holds on single-domain machines. Address = device << 16 | function.
+    return { vendor: 'amd', name: d.name, pci_device: dev ? `0x${dev[1].toLowerCase()}` : null,
+      pci_slot: d.bus == null || d.address == null ? null : `0000:${h(d.bus)}:${h(d.address >> 16)}.${d.address & 0xffff}`, adapter_luid: d.luid,
+      vram_total: d.total ?? null, vram_used: d.used ?? null, display: null }; // display not detected; vram_used includes the desktop's share
+  });
+}
+
 function gpus(cfg = {}) {
   const out = [];
   if (process.platform === 'linux' || SYS) {
@@ -218,6 +244,8 @@ function gpus(cfg = {}) {
       display: true, display_outputs: [], // macOS always runs its window server on this GPU
       product: (/"product-name" = <"([^"]+)">/.exec(run(['ioreg', '-p', 'IODeviceTree', '-r', '-n', 'product', '-d', '1']).stdout || '') || [])[1] || null });
   }
+  if (process.platform === 'win32') out.push(...winAmdGpus(run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(WIN_AMD_PS, 'utf16le').toString('base64')]).stdout));
   const nv = run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,pci.bus_id', '--format=csv,noheader,nounits']);
   if (nv.status === 0) for (const l of nv.stdout.split('\n').filter(Boolean)) {
     const [name, total, used, bus] = l.split(',').map((s) => s.trim());
@@ -451,7 +479,8 @@ async function attach(cfg, query, res) {
   for (const e of cfg.preempt || []) if (run(e.active).status === 0) {
     const r = runPreempt(e, 'stop'); l.stopped.push(e); send({ event: 'preempted', ...r });
   }
-  const busy = gpuUsers(); if (busy.length) return endLease(l, 'gpu-in-use', send, res, { processes: busy });
+  // a process on another GPU of the node (e.g. Windows' desktop on an NVIDIA card) does not block a lease on lease_gpu
+  const busy = gpuUsers().filter((u) => !u.pci_slot || !cfg.lease_gpu || u.pci_slot === cfg.lease_gpu); if (busy.length) return endLease(l, 'gpu-in-use', send, res, { processes: busy });
   if (need !== null) { // the client's model needs this much: refuse before rpc-server, with the services restored
     let g, free = -1; const until = Date.now() + 15000; // a stopped service's VRAM is freed shortly after it exits
     for (;;) {
@@ -671,12 +700,22 @@ function serve() {
     } catch (e) { if (!res.headersSent) refuse(res, 500, 'error', { error: e.message }); else res.end(); }
   });
   api.on('tlsClientError', () => {}); // unauthenticated clients are dropped by TLS itself
-  api.listen(cfg.port, cfg.host || '0.0.0.0', () => console.error(`etgpu-rpc-node: control on ${cfg.host || '0.0.0.0'}:${cfg.port}, relay on :${cfg.relay_port} during a lease, rpc-server on 127.0.0.1:${cfg.rpc_port}`
-    + (cfg.images ? `, sd-server on 127.0.0.1:${cfg.image_port} for ${Object.keys(cfg.images).join(', ')}` : '')));
   const shutdown = async () => { if (lease) await endLease(lease, 'serve-stopped', () => {}, { writableEnded: true }); process.exit(0); };
   for (const s of ['SIGINT', 'SIGTERM']) process.on(s, shutdown);
-  // Windows has no SIGTERM for another process: `stop` connects to this pipe instead (same checked release)
-  if (process.platform === 'win32') { net.createServer((c) => { c.on('error', () => {}); c.end(); shutdown(); }).listen(stopPipe()); writeJson(p('serve.pid'), process.pid); }
+  api.listen(cfg.port, cfg.host || '0.0.0.0', () => {
+    console.error(`etgpu-rpc-node: control on ${cfg.host || '0.0.0.0'}:${cfg.port}, relay on :${cfg.relay_port} during a lease, rpc-server on 127.0.0.1:${cfg.rpc_port}`
+      + (cfg.images ? `, sd-server on 127.0.0.1:${cfg.image_port} for ${Object.keys(cfg.images).join(', ')}` : ''));
+    // Windows has no SIGTERM for another process: `stop` connects to this pipe instead (same checked release).
+    // serve.pid is written only once the control port and the pipe listen: `start` reads it as ready.
+    if (process.platform === 'win32') net.createServer((c) => { c.on('error', () => {}); c.end(); shutdown(); })
+      .listen(stopPipe(), () => writeJson(p('serve.pid'), process.pid));
+  });
+}
+
+/// After `stop` ended lease `l`: its release record must exist and say confirmed, else stop fails (exit 1).
+function checkRelease(l) {
+  const r = readJson(p('state', 'history', `${l.id}.json`), null);
+  if (r?.release?.confirmed !== true) die(`lease ${l.id} ended, but its release is ${r ? 'not confirmed' : 'not recorded'}: etgpu-rpc-node call <node> postmortem ${l.id}`);
 }
 
 const stopPipe = () => `\\\\.\\pipe\\etgpu-rpc-node-${crypto.createHash('sha256').update(HOME).digest('hex').slice(0, 16)}`;
@@ -854,6 +893,7 @@ function service(verb) {
   }
   const ended = verb === 'stop' && s.lease; s = state();
   if (verb === 'start' && !s.loaded) die(`not running (see ${p('serve.log')})`);
+  if (ended && !s.loaded) checkRelease(ended);
   console.log(s.loaded ? `running${s.pid ? ` (pid ${s.pid})` : ''}; lease: ${s.lease ? s.lease.id : 'none'}`
     : `stopped${ended ? `; ended lease ${ended.id}` : ''}`);
 }
@@ -884,6 +924,7 @@ async function winService(verb) {
     await new Promise((r) => { const c = net.connect(stopPipe()); c.on('error', r); c.on('close', r); });
     await wait(() => !pid());
     if (pid()) die('serve did not exit in 40 s');
+    if (ended) checkRelease(ended);
   }
   const lease = readJson(p('state', 'lease.json'), null);
   console.log(pid() ? `running (pid ${pid()}); lease: ${lease ? lease.id : 'none'}` : `stopped${ended ? `; ended lease ${ended.id}` : ''}`);
